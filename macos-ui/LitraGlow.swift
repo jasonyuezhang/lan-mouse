@@ -119,6 +119,20 @@ enum LitraGlow {
         report.count == 20 && report.prefix(5).elementsEqual([0x11, 0xff, 0xff, 0x04, function.rawValue << 4 | 0x0b])
     }
 
+    /// Another client's reading of the value `setter` wrote: Logitech's
+    /// software reads a value back as soon as it sees any client set it.
+    static func followUp(_ report: [UInt8], to setter: Function) -> Bool {
+        let reading: Function
+        switch setter {
+        case .setPower: reading = .power
+        case .setBrightness: reading = .brightness
+        case .setTemperature: reading = .temperature
+        default: return false
+        }
+        return report.count == 20 && report.prefix(3).elementsEqual([0x11, 0xff, 0x04])
+            && report[3] >> 4 == reading.rawValue && report[3] & 0x0f != 0x0b
+    }
+
     private final class Replies {
         var reports: [[UInt8]] = []
     }
@@ -157,46 +171,63 @@ enum LitraGlow {
         }
 
         // One request at a time: send, then wait for its reply or refusal.
-        func exchange(_ bytes: [UInt8], _ function: Function, wait: TimeInterval) throws -> [UInt8]? {
-            replies.reports.removeAll()
-            let result = IOHIDDeviceSetReport(device, kIOHIDReportTypeOutput, 0x11, bytes, bytes.count)
-            guard result == kIOReturnSuccess else { throw Failure.usb(result) }
-            let deadline = ProcessInfo.processInfo.systemUptime + wait
-            while ProcessInfo.processInfo.systemUptime < deadline {
-                CFRunLoopRunInMode(.defaultMode, 0.05, true)
-                for reply in replies.reports {
-                    if answers(reply, function) { return reply }
-                    if refused(reply, function) { return nil }
-                }
+        // The light answers one request about every 90 ms and drops a request
+        // that overlaps another client's, so an unanswered one is sent again;
+        // every request here is safe to repeat.
+        func exchange(_ bytes: [UInt8], _ function: Function, attempts: Int) throws -> [UInt8]? {
+            for _ in 0..<attempts {
                 replies.reports.removeAll()
+                let result = IOHIDDeviceSetReport(device, kIOHIDReportTypeOutput, 0x11, bytes, bytes.count)
+                guard result == kIOReturnSuccess else { throw Failure.usb(result) }
+                let deadline = ProcessInfo.processInfo.systemUptime + 0.3
+                while ProcessInfo.processInfo.systemUptime < deadline {
+                    CFRunLoopRunInMode(.defaultMode, 0.05, true)
+                    for reply in replies.reports {
+                        if answers(reply, function) { return reply }
+                        if refused(reply, function) { return nil }
+                    }
+                    replies.reports.removeAll()
+                }
             }
             return nil
         }
         func read(_ function: Function) throws -> [UInt8] {
-            guard let reply = try exchange(report(function), function, wait: 1) else { throw Failure.noResponse }
+            guard let reply = try exchange(report(function), function, attempts: 4) else { throw Failure.noResponse }
             return reply
+        }
+        // The state read below is the result, so a missing or refused
+        // acknowledgement is not an error by itself. After an acknowledged
+        // write, let Logitech's software finish its own reading of the new
+        // value: a request sent before that is the one the light drops.
+        func write(_ bytes: [UInt8], _ function: Function) throws {
+            guard try exchange(bytes, function, attempts: 3) != nil else { return }
+            let deadline = ProcessInfo.processInfo.systemUptime + 0.12
+            while !replies.reports.contains(where: { followUp($0, to: function) }),
+                  ProcessInfo.processInfo.systemUptime < deadline {
+                replies.reports.removeAll()
+                CFRunLoopRunInMode(.defaultMode, 0.05, true)
+            }
         }
 
         var limits = known ?? .glow
         if known == nil,
-           let brightness = try exchange(report(.brightnessLimit), .brightnessLimit, wait: 0.3)
+           let brightness = try exchange(report(.brightnessLimit), .brightnessLimit, attempts: 2)
                .flatMap({ limit($0, .brightnessLimit, fallback: limits.brightness) }),
-           let temperature = try exchange(report(.temperatureLimit), .temperatureLimit, wait: 0.3)
+           let temperature = try exchange(report(.temperatureLimit), .temperatureLimit, attempts: 2)
                .flatMap({ limit($0, .temperatureLimit, fallback: limits.temperature) }) {
             limits = Limits(brightness: brightness, temperature: temperature, reported: true)
         }
 
-        // The state read below is the result, so a missing or refused
-        // acknowledgement is not an error by itself. Power goes last so a
-        // light that is switched on starts at the requested settings.
+        // Power goes last so a light that is switched on starts at the
+        // requested settings.
         if let brightness = change.brightness {
-            _ = try exchange(report(brightness: brightness, within: limits.brightness), .setBrightness, wait: 0.3)
+            try write(report(brightness: brightness, within: limits.brightness), .setBrightness)
         }
         if let temperature = change.temperature {
-            _ = try exchange(report(temperature: temperature, within: limits.temperature), .setTemperature, wait: 0.3)
+            try write(report(temperature: temperature, within: limits.temperature), .setTemperature)
         }
         if let power = change.power {
-            _ = try exchange(report(power: power), .setPower, wait: 0.3)
+            try write(report(power: power), .setPower)
         }
 
         guard let power = powerState(try read(.power)),

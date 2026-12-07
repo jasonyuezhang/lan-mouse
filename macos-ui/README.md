@@ -37,6 +37,11 @@ temperature when the menu opens and every two seconds while visible, including
 changes made with its physical buttons or Logitech's app. USB failures show an
 explanation and are retried while the menu stays open.
 
+The light answers one request at a time and drops a request that overlaps
+another program's, such as Logi Options+ reading a value back after a change.
+Unanswered requests are sent again, so the error appears only when the light
+stays silent for more than a second.
+
 The sliders use the ranges the light reports. If it does not report them, they
 use the Litra Glow's published ranges: 20 to 250 lumens, shown as 0 to 100%,
 and 2700 K to 6500 K in steps of 100 K. Values outside the range are clamped.
