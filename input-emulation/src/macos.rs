@@ -412,6 +412,31 @@ fn modifier_flags_changed_flags(depressed: XMods) -> CGEventFlags {
     CGEventFlags::from_bits_retain(flags.bits() | device_bits)
 }
 
+/// The modifier key to name in a `FlagsChanged` that brings applications in
+/// line with a modifier snapshot, or `None` when the snapshot agrees with what
+/// the key events already reported.
+///
+/// Key events post their own `FlagsChanged`, so this only fires when a
+/// snapshot disagrees with them: a Mac peer reports Caps Lock turning off as a
+/// key release (which does not toggle the lock) followed by a snapshot, and a
+/// lost key event or the release of one of two same-kind modifiers is only
+/// visible in the snapshot.
+fn modifier_resync_key(before: XMods, after: XMods) -> Option<CGKeyCode> {
+    const KEYS: [(CGEventFlags, CGKeyCode); 5] = [
+        (CGEventFlags::CGEventFlagAlphaShift, 0x39),
+        (CGEventFlags::CGEventFlagShift, 0x38),
+        (CGEventFlags::CGEventFlagControl, 0x3B),
+        (CGEventFlags::CGEventFlagAlternate, 0x3A),
+        (CGEventFlags::CGEventFlagCommand, 0x37),
+    ];
+    let (before, after) = (to_cgevent_flags(before), to_cgevent_flags(after));
+    let changed = before.symmetric_difference(after);
+    let (flag, key) = KEYS.into_iter().find(|(flag, _)| changed.contains(*flag))?;
+    let right_option =
+        flag == CGEventFlags::CGEventFlagAlternate && (before | after).bits() & 0x60 == 0x40;
+    Some(if right_option { 0x3D } else { key })
+}
+
 fn get_display_at_point(x: CGFloat, y: CGFloat) -> Option<CGDirectDisplayID> {
     let mut displays: [CGDirectDisplayID; 16] = [0; 16];
     let mut display_count: u32 = 0;
@@ -777,13 +802,19 @@ impl Emulation for MacOSEmulation {
                     locked,
                     group,
                 } => {
-                    // Only update internal modifier state here. The per-key handler
-                    // above already posts a FlagsChanged event (with the real
-                    // keycode) for each modifier Key event the client sends
-                    // alongside this state update. Posting one here as well would
-                    // duplicate it — and with the old bare CGEvent it injected a
-                    // phantom keycode-0 ("A") key on every modifier change (#450).
+                    // The per-key handler above already posts a FlagsChanged
+                    // event (with the real keycode) for each modifier Key event
+                    // the client sends alongside this state update, so one is
+                    // posted here only when the snapshot disagrees with it.
+                    // Posting unconditionally would duplicate it — and with the
+                    // old bare CGEvent it injected a phantom keycode-0 ("A") key
+                    // on every modifier change (#450).
+                    let before = self.modifier_state.get();
                     set_modifiers(&self.modifier_state, depressed, latched, locked, group);
+                    let after = self.modifier_state.get();
+                    if let Some(key) = modifier_resync_key(before, after) {
+                        modifier_key_event(self.event_source.clone(), key, after);
+                    }
                 }
             },
         }
@@ -1125,6 +1156,52 @@ mod repeat_tests {
         update_modifiers(&mods, caps, 0);
         set_modifiers(&mods, 0, 0, 0, 0);
         assert!(mods.get().is_empty());
+    }
+
+    #[test]
+    fn snapshots_resync_only_what_key_events_did_not_report() {
+        let caps = scancode::Linux::KeyCapsLock as u32;
+        let lock = XMods::LockMask.bits();
+        let snapshot = |mods: &Cell<XMods>, depressed: u32, locked: u32| {
+            let before = mods.get();
+            set_modifiers(mods, depressed, 0, locked, 0);
+            modifier_resync_key(before, mods.get())
+        };
+
+        // Mac peer turns Caps Lock on: the key event reports it
+        let mods = Cell::new(XMods::empty());
+        update_modifiers(&mods, caps, input_event::KEY_PRESSED_NO_REPEAT);
+        assert_eq!(snapshot(&mods, lock, lock), None);
+        // ... and off: the release does not toggle, so its FlagsChanged still
+        // carries the lock and the snapshot has to clear it
+        update_modifiers(&mods, caps, 0);
+        assert!(
+            modifier_flags_changed_flags(mods.get()).contains(CGEventFlags::CGEventFlagAlphaShift)
+        );
+        assert_eq!(snapshot(&mods, 0, 0), Some(0x39));
+        assert_eq!(modifier_flags_changed_flags(mods.get()).bits(), 0x100);
+
+        // an ordinary press and release is reported by its key events alone
+        let shift = scancode::Linux::KeyLeftShift as u32;
+        update_modifiers(&mods, shift, input_event::KEY_PRESSED_NO_REPEAT);
+        assert_eq!(snapshot(&mods, XMods::ShiftMask.bits(), 0), None);
+        update_modifiers(&mods, shift, 0);
+        assert_eq!(snapshot(&mods, 0, 0), None);
+
+        // left Shift released while right Shift is still held
+        update_modifiers(&mods, shift, input_event::KEY_PRESSED_NO_REPEAT);
+        update_modifiers(&mods, shift, 0);
+        assert_eq!(snapshot(&mods, XMods::ShiftMask.bits(), 0), Some(0x38));
+        // a lost release is healed by the next snapshot
+        assert_eq!(snapshot(&mods, 0, 0), Some(0x38));
+
+        // the Option side alone never triggers a resync, and names its key
+        let alt = scancode::Linux::KeyRightalt as u32;
+        update_modifiers(&mods, alt, input_event::KEY_PRESSED_NO_REPEAT);
+        assert_eq!(snapshot(&mods, XMods::Mod1Mask.bits(), 0), None);
+        assert_eq!(snapshot(&mods, 0, 0), Some(0x3D));
+        assert_eq!(snapshot(&mods, XMods::Mod1Mask.bits(), 0), Some(0x3A));
+        assert_eq!(snapshot(&mods, XMods::Mod5Mask.bits(), 0), None);
     }
 
     #[tokio::test]
