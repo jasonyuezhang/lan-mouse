@@ -25,6 +25,9 @@ pub const CG_DOCK_GESTURE: u8 = 30;
 /// `kCGScrollWheelEventPointDeltaAxis1` / `Axis2`.
 const SCROLL_POINT_DELTA_AXIS_1: u8 = 96;
 const SCROLL_POINT_DELTA_AXIS_2: u8 = 97;
+/// `isDirectionInvertedFromDevice`: non-zero when Natural Scrolling shaped the
+/// deltas of a scroll event.
+const SCROLL_INVERTED_FROM_DEVICE: u8 = 137;
 
 /// Fields that carry gesture/scroll payload. Everything else (location,
 /// timestamp, window and source-process ids, user data) belongs to the
@@ -133,11 +136,21 @@ impl TrackpadEvent {
 
     /// Pixel scroll for peers without the trackpad capability. Gestures have
     /// no portable equivalent and yield nothing.
+    ///
+    /// The values follow the wire convention of [`PointerEvent::Axis`], the
+    /// same as the macOS capture of a plain continuous scroll: point deltas
+    /// are negated when Natural Scrolling was on at the capturing Mac, so the
+    /// receiver can apply its own scroll direction.
     pub fn scroll_fallback(&self) -> impl Iterator<Item = PointerEvent> {
+        let sign = if self.integer(SCROLL_INVERTED_FROM_DEVICE) != 0 {
+            -1
+        } else {
+            1
+        };
         let (v, h) = if self.cg_type == CG_SCROLL_WHEEL {
             (
-                self.integer(SCROLL_POINT_DELTA_AXIS_1),
-                self.integer(SCROLL_POINT_DELTA_AXIS_2),
+                sign * self.integer(SCROLL_POINT_DELTA_AXIS_1),
+                sign * self.integer(SCROLL_POINT_DELTA_AXIS_2),
             )
         } else {
             (0, 0)
@@ -245,6 +258,32 @@ mod tests {
         let mut pinch = TrackpadEvent::new(CG_GESTURE);
         pinch.push(96, TrackpadValue::Integer(5)).unwrap();
         assert_eq!(pinch.scroll_fallback().count(), 0);
+    }
+
+    #[test]
+    fn scroll_fallback_undoes_natural_scrolling_of_the_capturing_mac() {
+        let mut scroll = TrackpadEvent::new(CG_SCROLL_WHEEL);
+        scroll.push(96, TrackpadValue::Integer(-7)).unwrap();
+        scroll.push(97, TrackpadValue::Integer(2)).unwrap();
+        scroll.push(137, TrackpadValue::Integer(1)).unwrap();
+        let axes: Vec<_> = scroll.scroll_fallback().collect();
+        assert_eq!(
+            axes,
+            [
+                PointerEvent::Axis {
+                    time: 0,
+                    axis: 0,
+                    value: 7.0
+                },
+                PointerEvent::Axis {
+                    time: 0,
+                    axis: 1,
+                    value: -2.0
+                },
+            ]
+        );
+        // the direction flag survives the reduction applied before replay
+        assert!(is_forwarded_field(CG_SCROLL_WHEEL, 137));
     }
 
     #[test]

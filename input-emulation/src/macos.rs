@@ -1,6 +1,10 @@
 use super::{Emulation, EmulationHandle, WarpPosition, error::EmulationError};
 use async_trait::async_trait;
 use bitflags::bitflags;
+use core_foundation::{base::TCFType, string::CFString};
+use core_foundation_sys::preferences::{
+    CFPreferencesGetAppBooleanValue, kCFPreferencesAnyApplication,
+};
 use core_graphics::base::CGFloat;
 use core_graphics::display::{
     CGDirectDisplayID, CGDisplay, CGDisplayBounds, CGGetDisplaysWithRect, CGPoint, CGRect, CGSize,
@@ -63,6 +67,8 @@ pub(crate) struct MacOSEmulation {
     repeat_interval: Duration,
     /// replays Dock swipes and ends any the peer leaves open
     dock_swipe: dock_swipe::DockSwipeReplay,
+    /// cached key for `natural_scroll_enabled`
+    natural_scroll_key: CFString,
 }
 
 /// Maps an evdev button code to the CGEventType used for drag events.
@@ -81,6 +87,22 @@ fn adopt_file_drag(pressed: &mut HashSet<u32>, button: u32, state: u32) -> bool 
     }
     pressed.insert(BTN_LEFT);
     true
+}
+
+/// Whether "Natural Scrolling" (`com.apple.swipescrolldirection`) is on. Real HID devices get
+/// this applied before their CGEvent exists; synthetic events bypass it, so we replicate it here
+/// to match what a real mouse would do on this Mac. See lan-mouse#481.
+fn natural_scroll_enabled(key: &CFString) -> bool {
+    let mut key_exists_and_valid = 0;
+    let value = unsafe {
+        CFPreferencesGetAppBooleanValue(
+            key.as_concrete_TypeRef(),
+            kCFPreferencesAnyApplication,
+            &mut key_exists_and_valid,
+        )
+    };
+    // default to enabled (macOS's factory default) if unset/invalid
+    key_exists_and_valid == 0 || value != 0
 }
 
 unsafe impl Send for MacOSEmulation {}
@@ -107,6 +129,7 @@ impl MacOSEmulation {
             repeat_delay,
             repeat_interval,
             dock_swipe: Default::default(),
+            natural_scroll_key: CFString::new("com.apple.swipescrolldirection"),
         })
     }
 
@@ -320,16 +343,98 @@ fn key_event(event_source: CGEventSource, key: u16, state: u8, modifiers: XMods)
     log::trace!("key event: {key} {state}");
 }
 
-fn modifier_event(event_source: CGEventSource, depressed: XMods) {
-    let Ok(event) = CGEvent::new(event_source) else {
-        log::warn!("could not create CGEvent");
+/// Posts a `FlagsChanged` event for a modifier key.
+///
+/// The event MUST carry the modifier's real virtual keycode. A bare
+/// `CGEvent::new()` defaults to keycode 0 (`kVK_ANSI_A`), so every modifier
+/// change arrived in apps as a phantom "A" key event — holding Ctrl registered
+/// as Ctrl+A and shortcut recorders captured "A" (issue #450).
+///
+/// Carrying the real keycode also matters for consumers that track *physical*
+/// modifier transitions through AppKit's `flagsChanged(with:)` rather than the
+/// flags on the key-down event — notably Apple Virtualization.framework guest
+/// views (`VZVirtualMachineView`), which derive guest modifier state from these
+/// `FlagsChanged` events. The event is built as a key-down so it gets a valid
+/// keycode; the type is then overridden to `FlagsChanged` and the *current*
+/// modifier flags (already updated by the caller) describe the new state.
+fn modifier_key_event(event_source: CGEventSource, key: u16, depressed: XMods) {
+    let Ok(event) = CGEvent::new_keyboard_event(event_source, key, true) else {
+        log::warn!("could not create modifier key event");
         return;
     };
-    let flags = to_cgevent_flags(depressed);
     event.set_type(CGEventType::FlagsChanged);
-    event.set_flags(flags);
+    event.set_flags(modifier_flags_changed_flags(depressed));
     post_remote_event(&event);
-    log::trace!("modifiers updated: {depressed:?}");
+    log::trace!("modifier key event: {key} {depressed:?}");
+}
+
+/// Builds the flag set for a modifier `FlagsChanged` event.
+///
+/// Combines the device-INDEPENDENT modifier word (what ordinary AppKit apps
+/// read) with the device-DEPENDENT low-word bits (IOKit `NX_DEVICE*KEYMASK` from
+/// `IOKit/hidsystem/IOLLEvent.h`) that a real hardware keyboard sets.
+///
+/// This matters for Apple Virtualization.framework guest views
+/// (`VZVirtualMachineView`, used by UTM's Apple backend, Parallels' macOS
+/// guests, VirtualBuddy, etc.): they derive the guest's modifier state from the
+/// `flagsChanged(with:)` responder method and read the device-dependent low
+/// word, not the per-key flags. macOS does NOT synthesize the low-word bits for
+/// posted (synthetic) events, so until we set them ourselves Cmd/Ctrl/Shift/Opt
+/// chords reached the guest unmodified (Shift+2 → "2", Cmd+C did nothing).
+///
+/// Ordinary apps mask incoming events to the device-independent word
+/// (`deviceIndependentFlagsMask`) and ignore these bits, so emitting them is
+/// hardware-faithful and safe for every app — no VM/bundle-id detection is
+/// required. See issue #450 and https://developer.apple.com/forums/thread/766014
+fn modifier_flags_changed_flags(depressed: XMods) -> CGEventFlags {
+    // Device-dependent modifier bits (IOLLEvent.h). lan-mouse collapses left
+    // and right Shift/Control/Command into a single mask, so we emit the
+    // left-hand device bit. The Option bits come from `to_cgevent_flags`,
+    // which knows the side of the Option key that was pressed.
+    const NX_DEVICE_L_CTRL: u64 = 0x0000_0001;
+    const NX_DEVICE_L_SHIFT: u64 = 0x0000_0002;
+    const NX_DEVICE_L_CMD: u64 = 0x0000_0008;
+
+    let mut device_bits: u64 = 0;
+    if depressed.contains(XMods::ShiftMask) {
+        device_bits |= NX_DEVICE_L_SHIFT;
+    }
+    if depressed.contains(XMods::ControlMask) {
+        device_bits |= NX_DEVICE_L_CTRL;
+    }
+    if depressed.contains(XMods::Mod4Mask) {
+        device_bits |= NX_DEVICE_L_CMD;
+    }
+
+    // CGEventFlagNonCoalesced is bit 8 (0x100), the marker a real hardware
+    // FlagsChanged carries on both press and release; VZ expects it present.
+    let flags = to_cgevent_flags(depressed) | CGEventFlags::CGEventFlagNonCoalesced;
+    CGEventFlags::from_bits_retain(flags.bits() | device_bits)
+}
+
+/// The modifier key to name in a `FlagsChanged` that brings applications in
+/// line with a modifier snapshot, or `None` when the snapshot agrees with what
+/// the key events already reported.
+///
+/// Key events post their own `FlagsChanged`, so this only fires when a
+/// snapshot disagrees with them: a Mac peer reports Caps Lock turning off as a
+/// key release (which does not toggle the lock) followed by a snapshot, and a
+/// lost key event or the release of one of two same-kind modifiers is only
+/// visible in the snapshot.
+fn modifier_resync_key(before: XMods, after: XMods) -> Option<CGKeyCode> {
+    const KEYS: [(CGEventFlags, CGKeyCode); 5] = [
+        (CGEventFlags::CGEventFlagAlphaShift, 0x39),
+        (CGEventFlags::CGEventFlagShift, 0x38),
+        (CGEventFlags::CGEventFlagControl, 0x3B),
+        (CGEventFlags::CGEventFlagAlternate, 0x3A),
+        (CGEventFlags::CGEventFlagCommand, 0x37),
+    ];
+    let (before, after) = (to_cgevent_flags(before), to_cgevent_flags(after));
+    let changed = before.symmetric_difference(after);
+    let (flag, key) = KEYS.into_iter().find(|(flag, _)| changed.contains(*flag))?;
+    let right_option =
+        flag == CGEventFlags::CGEventFlagAlternate && (before | after).bits() & 0x60 == 0x40;
+    Some(if right_option { 0x3D } else { key })
 }
 
 fn get_display_at_point(x: CGFloat, y: CGFloat) -> Option<CGDirectDisplayID> {
@@ -551,7 +656,11 @@ impl Emulation for MacOSEmulation {
                         axis,
                         value,
                     } => {
-                        let value = value as i32;
+                        let value = if natural_scroll_enabled(&self.natural_scroll_key) {
+                            -value as i32
+                        } else {
+                            value as i32
+                        };
                         let (count, wheel1, wheel2, wheel3) = match axis {
                             0 => (1, value, 0, 0), // 0 = vertical => 1 scroll wheel device (y axis)
                             1 => (2, 0, value, 0), // 1 = horizontal => 2 scroll wheel devices (y, x) -> (0, x)
@@ -577,6 +686,11 @@ impl Emulation for MacOSEmulation {
                         self.post_pointer_event(&event);
                     }
                     PointerEvent::AxisDiscrete120 { axis, value } => {
+                        let value = if natural_scroll_enabled(&self.natural_scroll_key) {
+                            value
+                        } else {
+                            -value
+                        };
                         const LINES_PER_STEP: i32 = 3;
                         let (count, wheel1, wheel2, wheel3) = match axis {
                             0 => (1, value / (120 / LINES_PER_STEP), 0, 0), // 0 = vertical => 1 scroll wheel device (y axis)
@@ -646,28 +760,39 @@ impl Emulation for MacOSEmulation {
                         return Ok(());
                     }
                     if is_modifier {
-                        modifier_event(self.event_source.clone(), self.modifier_state.get());
-                    }
-                    match state {
-                        // pressed
-                        1 => self.spawn_repeat_task(code).await,
-                        input_event::KEY_PRESSED_NO_REPEAT | input_event::KEY_REPEATED => {
-                            self.cancel_repeat_task().await;
-                            key_event(
-                                self.event_source.clone(),
-                                code,
-                                state,
-                                self.modifier_state.get(),
-                            );
-                        }
-                        _ => {
-                            self.cancel_repeat_task().await;
-                            key_event(
-                                self.event_source.clone(),
-                                code,
-                                0,
-                                self.modifier_state.get(),
-                            );
+                        // Modifier keys are posted as FlagsChanged events carrying
+                        // their real keycode (see modifier_key_event). They must NOT
+                        // enter the key-repeat machinery: there is only one repeat
+                        // slot, so pressing a second modifier would cancel the first
+                        // modifier's repeat task and post a keyUp while it is still
+                        // physically held, tearing chords apart (issue #450, #357).
+                        modifier_key_event(
+                            self.event_source.clone(),
+                            code,
+                            self.modifier_state.get(),
+                        );
+                    } else {
+                        match state {
+                            // pressed
+                            1 => self.spawn_repeat_task(code).await,
+                            input_event::KEY_PRESSED_NO_REPEAT | input_event::KEY_REPEATED => {
+                                self.cancel_repeat_task().await;
+                                key_event(
+                                    self.event_source.clone(),
+                                    code,
+                                    state,
+                                    self.modifier_state.get(),
+                                );
+                            }
+                            _ => {
+                                self.cancel_repeat_task().await;
+                                key_event(
+                                    self.event_source.clone(),
+                                    code,
+                                    0,
+                                    self.modifier_state.get(),
+                                );
+                            }
                         }
                     }
                 }
@@ -677,8 +802,19 @@ impl Emulation for MacOSEmulation {
                     locked,
                     group,
                 } => {
+                    // The per-key handler above already posts a FlagsChanged
+                    // event (with the real keycode) for each modifier Key event
+                    // the client sends alongside this state update, so one is
+                    // posted here only when the snapshot disagrees with it.
+                    // Posting unconditionally would duplicate it — and with the
+                    // old bare CGEvent it injected a phantom keycode-0 ("A") key
+                    // on every modifier change (#450).
+                    let before = self.modifier_state.get();
                     set_modifiers(&self.modifier_state, depressed, latched, locked, group);
-                    modifier_event(self.event_source.clone(), self.modifier_state.get());
+                    let after = self.modifier_state.get();
+                    if let Some(key) = modifier_resync_key(before, after) {
+                        modifier_key_event(self.event_source.clone(), key, after);
+                    }
                 }
             },
         }
@@ -781,9 +917,23 @@ fn display_rectangles() -> Vec<Rect> {
 
 fn update_modifiers(modifiers: &Cell<XMods>, key: u32, state: u8) -> bool {
     if let Ok(key) = scancode::Linux::try_from(key) {
+        // Caps Lock is a LOCKING modifier: a press toggles a persistent state
+        // rather than being active only while physically held. Toggle on
+        // key-down and ignore key-up, so the AlphaShift flag stays set on every
+        // following keystroke until Caps Lock is pressed again. (A synthetic
+        // CGEvent can't flip the hardware Caps Lock LED, but carrying the flag
+        // produces the correct upper-case output — and, like real Caps Lock,
+        // leaves the number-row symbols unshifted.)
+        if matches!(key, scancode::Linux::KeyCapsLock) {
+            if matches!(state, 1 | input_event::KEY_PRESSED_NO_REPEAT) {
+                let mut mods = modifiers.get();
+                mods.toggle(XMods::LockMask);
+                modifiers.set(mods);
+            }
+            return true;
+        }
         let mask = match key {
             scancode::Linux::KeyLeftShift | scancode::Linux::KeyRightShift => XMods::ShiftMask,
-            scancode::Linux::KeyCapsLock => XMods::LockMask,
             scancode::Linux::KeyLeftCtrl | scancode::Linux::KeyRightCtrl => XMods::ControlMask,
             scancode::Linux::KeyLeftAlt => XMods::LeftAlt,
             scancode::Linux::KeyRightalt => XMods::RightAlt,
@@ -828,11 +978,10 @@ fn set_modifiers(
         depressed |= active_modifiers.get() & (XMods::LeftAlt | XMods::RightAlt);
     }
     let _latched = XMods::from_bits(latched).unwrap_or_default();
-    let _locked = XMods::from_bits(locked).unwrap_or_default();
+    let locked = XMods::from_bits_truncate(locked);
     let _group = XMods::from_bits(group).unwrap_or_default();
 
-    // we only care about the depressed modifiers for now
-    active_modifiers.replace(depressed);
+    active_modifiers.replace(depressed | (locked & XMods::LockMask));
 }
 
 fn to_cgevent_flags(depressed: XMods) -> CGEventFlags {
@@ -846,15 +995,23 @@ fn to_cgevent_flags(depressed: XMods) -> CGEventFlags {
     if depressed.contains(XMods::ControlMask) {
         flags |= CGEventFlags::CGEventFlagControl;
     }
-    if depressed.contains(XMods::Mod1Mask) {
+    // Mod1 is Alt. Mod5 is ISO_Level3_Shift (AltGr), which is how the Alt key is
+    // reported on many xkb keymaps (including COSMIC's default) in the wholesale
+    // Modifiers state events. Map both to Option so Alt/Option chords are not
+    // silently dropped (issue #450).
+    if depressed.contains(XMods::Mod1Mask) || depressed.contains(XMods::Mod5Mask) {
         flags |= CGEventFlags::CGEventFlagAlternate;
         // iTerm2's extended keyboard protocol checks these device-specific
         // flags to recognize Option as Alt. A generic mask alone is not enough.
-        // Use left Option when a backend provides only a modifier snapshot.
-        if depressed.contains(XMods::LeftAlt) || !depressed.contains(XMods::RightAlt) {
+        // Use left Option when a backend provides only a Mod1 snapshot; AltGr
+        // (Mod5) is physically the right Alt key.
+        let right = depressed.intersects(XMods::RightAlt | XMods::Mod5Mask);
+        if depressed.contains(XMods::LeftAlt)
+            || (depressed.contains(XMods::Mod1Mask) && !depressed.contains(XMods::RightAlt))
+        {
             flags |= CGEventFlags::from_bits_retain(0x20); // NX_DEVICELALTKEYMASK
         }
-        if depressed.contains(XMods::RightAlt) {
+        if right {
             flags |= CGEventFlags::from_bits_retain(0x40); // NX_DEVICERALTKEYMASK
         }
     }
@@ -936,6 +1093,115 @@ mod repeat_tests {
         assert_eq!(to_cgevent_flags(mods.get()).bits(), 0x80040);
         update_modifiers(&mods, scancode::Linux::KeyRightalt as u32, 0);
         assert!(to_cgevent_flags(mods.get()).is_empty());
+    }
+
+    #[test]
+    fn modifier_flags_changed_keeps_the_option_side() {
+        const NON_COALESCED: u64 = 0x100;
+        for (key, side) in [
+            (scancode::Linux::KeyLeftAlt, 0x20),
+            (scancode::Linux::KeyRightalt, 0x40),
+        ] {
+            let mods = Cell::new(XMods::empty());
+            update_modifiers(&mods, key as u32, input_event::KEY_PRESSED_NO_REPEAT);
+            assert_eq!(
+                modifier_flags_changed_flags(mods.get()).bits(),
+                0x80000 | NON_COALESCED | side
+            );
+        }
+        // AltGr from a modifier snapshot is the right Option key
+        assert_eq!(
+            modifier_flags_changed_flags(XMods::Mod5Mask).bits(),
+            0x80000 | NON_COALESCED | 0x40
+        );
+        assert_eq!(to_cgevent_flags(XMods::Mod5Mask).bits(), 0x80040);
+        // Shift, Control and Command carry their left device bit
+        assert_eq!(
+            modifier_flags_changed_flags(XMods::ShiftMask | XMods::ControlMask | XMods::Mod4Mask)
+                .bits(),
+            0x20000 | 0x40000 | 0x100000 | NON_COALESCED | 0x2 | 0x1 | 0x8
+        );
+        assert_eq!(
+            modifier_flags_changed_flags(XMods::empty()).bits(),
+            NON_COALESCED
+        );
+    }
+
+    #[test]
+    fn caps_lock_toggles_and_follows_the_locked_snapshot() {
+        let caps = scancode::Linux::KeyCapsLock as u32;
+        let mods = Cell::new(XMods::empty());
+        // a peer that reports each physical press and release
+        assert!(update_modifiers(&mods, caps, 1));
+        assert!(update_modifiers(&mods, caps, 0));
+        assert_eq!(mods.get(), XMods::LockMask);
+        // the lock survives snapshots sent with other keys
+        set_modifiers(&mods, XMods::ShiftMask.bits(), 0, XMods::LockMask.bits(), 0);
+        assert_eq!(mods.get(), XMods::ShiftMask | XMods::LockMask);
+        // presses from a peer that times its own key repeat toggle too
+        assert!(update_modifiers(
+            &mods,
+            caps,
+            input_event::KEY_PRESSED_NO_REPEAT
+        ));
+        assert!(update_modifiers(&mods, caps, 0));
+        assert_eq!(mods.get(), XMods::ShiftMask);
+
+        // a Mac peer reports lock on as a press and lock off as a release,
+        // each followed by a snapshot; the snapshot turns the lock off
+        let mods = Cell::new(XMods::empty());
+        update_modifiers(&mods, caps, 1);
+        set_modifiers(&mods, XMods::LockMask.bits(), 0, XMods::LockMask.bits(), 0);
+        assert_eq!(mods.get(), XMods::LockMask);
+        update_modifiers(&mods, caps, 0);
+        set_modifiers(&mods, 0, 0, 0, 0);
+        assert!(mods.get().is_empty());
+    }
+
+    #[test]
+    fn snapshots_resync_only_what_key_events_did_not_report() {
+        let caps = scancode::Linux::KeyCapsLock as u32;
+        let lock = XMods::LockMask.bits();
+        let snapshot = |mods: &Cell<XMods>, depressed: u32, locked: u32| {
+            let before = mods.get();
+            set_modifiers(mods, depressed, 0, locked, 0);
+            modifier_resync_key(before, mods.get())
+        };
+
+        // Mac peer turns Caps Lock on: the key event reports it
+        let mods = Cell::new(XMods::empty());
+        update_modifiers(&mods, caps, input_event::KEY_PRESSED_NO_REPEAT);
+        assert_eq!(snapshot(&mods, lock, lock), None);
+        // ... and off: the release does not toggle, so its FlagsChanged still
+        // carries the lock and the snapshot has to clear it
+        update_modifiers(&mods, caps, 0);
+        assert!(
+            modifier_flags_changed_flags(mods.get()).contains(CGEventFlags::CGEventFlagAlphaShift)
+        );
+        assert_eq!(snapshot(&mods, 0, 0), Some(0x39));
+        assert_eq!(modifier_flags_changed_flags(mods.get()).bits(), 0x100);
+
+        // an ordinary press and release is reported by its key events alone
+        let shift = scancode::Linux::KeyLeftShift as u32;
+        update_modifiers(&mods, shift, input_event::KEY_PRESSED_NO_REPEAT);
+        assert_eq!(snapshot(&mods, XMods::ShiftMask.bits(), 0), None);
+        update_modifiers(&mods, shift, 0);
+        assert_eq!(snapshot(&mods, 0, 0), None);
+
+        // left Shift released while right Shift is still held
+        update_modifiers(&mods, shift, input_event::KEY_PRESSED_NO_REPEAT);
+        update_modifiers(&mods, shift, 0);
+        assert_eq!(snapshot(&mods, XMods::ShiftMask.bits(), 0), Some(0x38));
+        // a lost release is healed by the next snapshot
+        assert_eq!(snapshot(&mods, 0, 0), Some(0x38));
+
+        // the Option side alone never triggers a resync, and names its key
+        let alt = scancode::Linux::KeyRightalt as u32;
+        update_modifiers(&mods, alt, input_event::KEY_PRESSED_NO_REPEAT);
+        assert_eq!(snapshot(&mods, XMods::Mod1Mask.bits(), 0), None);
+        assert_eq!(snapshot(&mods, 0, 0), Some(0x3D));
+        assert_eq!(snapshot(&mods, XMods::Mod1Mask.bits(), 0), Some(0x3A));
+        assert_eq!(snapshot(&mods, XMods::Mod5Mask.bits(), 0), None);
     }
 
     #[tokio::test]

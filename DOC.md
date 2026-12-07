@@ -100,6 +100,13 @@ scroll and never see gestures, so mixed setups are unaffected. Run
 sharing paused to confirm the local Mac accepts recreated events; its last step
 switches one Space over and back.
 
+Scroll direction: replayed trackpad scrolling is a copy of the sender's events,
+so it follows the **sending** Mac's Natural Scrolling setting. Wheel (line)
+scrolling and the pixel-scroll fallback use the direction-neutral wire
+convention instead, so they follow the **receiving** computer's setting; the
+fallback negates point deltas when the sender's event was marked as inverted
+from the device (field 137). The two agree when both Macs use the same setting.
+
 ## macOS edge handoff stability
 
 The macOS capture backend allows a new edge crossing only when motion points
@@ -121,7 +128,9 @@ The macOS receiver preserves left/right Option key flags when posting keyboard
 events. iTerm2's extended keyboard protocol uses these flags to recognize Alt,
 so the generic Option flag alone can work in a plain shell but fail in terminal
 apps using that protocol. Modifier-only input without a known side defaults to
-left Option. Key release and modifier resets clear the side information.
+left Option, except AltGr (Mod5), which is right Option. Key release and
+modifier resets clear the side information. Modifier keys are posted as
+`FlagsChanged` events with their own key code and the same side flags.
 
 ## Experimental virtual-HID compatibility test
 
