@@ -84,6 +84,16 @@ import Foundation
         check(!LitraGlow.refused(reply([0x11, 0xff, 0xff, 0x04, 0x2b, 0x07]), .temperatureLimit))
         check(!LitraGlow.refused(reply([0x11, 0xff, 0x04, 0x2b]), .brightnessLimit))
         check(!LitraGlow.refused([0x11, 0xff, 0xff, 0x04, 0x2b], .brightnessLimit))
+
+        // Another client's reading of a value just written, never our own.
+        check(LitraGlow.followUp(reply([0x11, 0xff, 0x04, 0x3e, 0x00, 0xc8]), to: .setBrightness))
+        check(LitraGlow.followUp(reply([0x11, 0xff, 0x04, 0x8e, 0x19, 0x64]), to: .setTemperature))
+        check(LitraGlow.followUp(reply([0x11, 0xff, 0x04, 0x0e, 0x01]), to: .setPower))
+        check(!LitraGlow.followUp(reply([0x11, 0xff, 0x04, 0x3b, 0x00, 0xc8]), to: .setBrightness)) // Our own reading.
+        check(!LitraGlow.followUp(reply([0x11, 0xff, 0x04, 0x4b]), to: .setBrightness)) // The acknowledgement.
+        check(!LitraGlow.followUp(reply([0x11, 0xff, 0x04, 0x8e, 0x19, 0x64]), to: .setBrightness))
+        check(!LitraGlow.followUp(reply([0x11, 0xff, 0x04, 0x3e]), to: .brightness))
+        check(!LitraGlow.followUp([0x11, 0xff, 0x04, 0x3e], to: .setBrightness))
         print("Litra Glow protocol checks passed")
 
         // Optional hardware checks; ordinary tests never change a connected light.
