@@ -13,8 +13,9 @@ use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use foreign_types::ForeignType;
 use input_event::{
     BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, KeyboardEvent, PointerEvent,
-    scancode,
+    TrackpadEvent, scancode,
     screen::{Edge, EdgeSegments, Rect},
+    trackpad::{CG_DOCK_GESTURE, CG_SCROLL_WHEEL, TrackpadValue},
 };
 use keycode::{KeyMap, KeyMapping};
 use std::cell::Cell;
@@ -25,6 +26,8 @@ use std::time::{Duration, Instant};
 use tokio::{sync::Notify, task::JoinHandle};
 
 use super::error::MacOSEmulationCreationError;
+
+mod dock_swipe;
 
 // Must match Mac Mouse Fix's kMFLanMouseEventTag. A tag identifies the
 // virtual device; it does not authorize a connection or enable the engine.
@@ -58,6 +61,8 @@ pub(crate) struct MacOSEmulation {
     /// the user's key repeat settings on this machine
     repeat_delay: Duration,
     repeat_interval: Duration,
+    /// replays Dock swipes and ends any the peer leaves open
+    dock_swipe: dock_swipe::DockSwipeReplay,
 }
 
 /// Maps an evdev button code to the CGEventType used for drag events.
@@ -101,6 +106,7 @@ impl MacOSEmulation {
             modifier_state: Rc::new(Cell::new(XMods::empty())),
             repeat_delay,
             repeat_interval,
+            dock_swipe: Default::default(),
         })
     }
 
@@ -111,6 +117,43 @@ impl MacOSEmulation {
     fn post_pointer_event(&self, event: &CGEvent) {
         event.set_flags(to_cgevent_flags(self.modifier_state.get()));
         post_remote_event(event);
+    }
+
+    /// Recreate a gesture / phased scroll captured on the other Mac. Location,
+    /// timestamp and source fields come from this Mac; only the payload fields
+    /// were forwarded (see `input_event::trackpad::is_forwarded_field`).
+    fn post_trackpad_event(&mut self, trackpad: &TrackpadEvent) {
+        if trackpad.cg_type() == CG_DOCK_GESTURE {
+            self.dock_swipe.post(&self.event_source, trackpad);
+            return;
+        }
+        /// `kCGEventType`-like private field used to set types CGEventType
+        /// cannot represent (gesture 29, dock gesture 30).
+        const EVENT_TYPE_FIELD: u32 = 55;
+        let event = if trackpad.cg_type() == CG_SCROLL_WHEEL {
+            CGEvent::new_scroll_event(
+                self.event_source.clone(),
+                ScrollEventUnit::PIXEL,
+                2,
+                0,
+                0,
+                0,
+            )
+        } else {
+            CGEvent::new(self.event_source.clone())
+                .inspect(|e| e.set_integer_value_field(EVENT_TYPE_FIELD, trackpad.cg_type().into()))
+        };
+        let Ok(event) = event else {
+            log::warn!("could not create {trackpad}");
+            return;
+        };
+        for (field, value) in trackpad.fields() {
+            match value {
+                TrackpadValue::Integer(v) => event.set_integer_value_field(field.into(), v),
+                TrackpadValue::Double(v) => event.set_double_value_field(field.into(), v),
+            }
+        }
+        self.post_pointer_event(&event);
     }
 
     fn get_mouse_location(&self) -> Option<CGPoint> {
@@ -566,6 +609,16 @@ impl Emulation for MacOSEmulation {
                     self.button_click_state = 0;
                 }
             }
+            Event::Trackpad(trackpad) => {
+                // replay only what a capturing Mac forwards
+                match trackpad.replayable() {
+                    Some(trackpad) => {
+                        self.post_trackpad_event(&trackpad);
+                        self.button_click_state = 0;
+                    }
+                    None => log::debug!("ignoring {trackpad}"),
+                }
+            }
             Event::Keyboard(keyboard_event) => match keyboard_event {
                 KeyboardEvent::Key {
                     time: _,
@@ -636,6 +689,7 @@ impl Emulation for MacOSEmulation {
     async fn create(&mut self, _handle: EmulationHandle) {}
 
     async fn destroy(&mut self, handle: EmulationHandle) {
+        self.dock_swipe.finish(&self.event_source);
         if self.file_drag_owner == Some(handle) {
             if let Err(error) = self
                 .consume(
@@ -654,6 +708,7 @@ impl Emulation for MacOSEmulation {
     }
 
     async fn terminate(&mut self) {
+        self.dock_swipe.finish(&self.event_source);
         self.cancel_repeat_task().await;
     }
 
