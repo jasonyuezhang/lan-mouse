@@ -318,8 +318,9 @@ the gtk frontend (see conditional compilation).
 The [Lan Mouse Control companion](macos-ui/README.md) provides a menu-bar on/off
 switch, live health and network latency, a position arranger, keyboard/mouse
 mappings, an input debugger, and guided pairing/removal for two Macs.
-The menu bar also controls the power of a USB-connected Logitech Litra Glow on
-this Mac, independently of mouse and keyboard sharing.
+The menu bar also controls the power, brightness and color temperature of a
+USB-connected Logitech Litra Glow on this Mac, independently of mouse and
+keyboard sharing.
 
 Between two Macs, the trackpad works on the other Mac like a local one:
 momentum scrolling and rubber-banding, back/forward swipes, pinch, rotate,

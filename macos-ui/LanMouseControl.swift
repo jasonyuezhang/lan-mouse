@@ -102,6 +102,18 @@ private struct LitraGlowMenu: View {
                 }))
                 .toggleStyle(.switch).controlSize(.small).disabled(light.busy)
                 .help("Turn the Litra Glow connected to this Mac on or off")
+                if let state = light.state {
+                    let brightness = state.limits.brightness
+                    LitraGlowSlider(title: "Brightness",
+                                    detail: "\((state.brightness - brightness.min) * 100 / (brightness.max - brightness.min))%",
+                                    value: state.brightness, limit: brightness,
+                                    icons: ("sun.min", "sun.max")) { light.set(brightness: $0) }
+                        .help("Brightness of the Litra Glow connected to this Mac")
+                    LitraGlowSlider(title: "Color Temperature", detail: "\(state.temperature) K",
+                                    value: state.temperature, limit: state.limits.temperature,
+                                    icons: ("flame", "snowflake")) { light.set(temperature: $0) }
+                        .help("Color temperature of the Litra Glow connected to this Mac, from warm to cool")
+                }
             } else {
                 HStack {
                     Text("Litra Glow")
@@ -121,6 +133,35 @@ private struct LitraGlowMenu: View {
                     do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { break }
                 }
             }
+    }
+}
+
+private struct LitraGlowSlider: View {
+    let title: String
+    let detail: String
+    let value: Int
+    let limit: LitraGlow.Limit
+    let icons: (String, String)
+    let set: (Int) -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(detail).monospacedDigit()
+            }.font(.caption).foregroundStyle(.secondary)
+            // No `step:`; that draws a tick per value. The controller snaps.
+            Slider(value: Binding(get: { Double(value) }, set: { set(Int($0.rounded())) }),
+                   in: Double(limit.min)...Double(limit.max)) {
+                Text(title)
+            } minimumValueLabel: {
+                Image(systemName: icons.0)
+            } maximumValueLabel: {
+                Image(systemName: icons.1)
+            }
+            .labelsHidden().controlSize(.small)
+            .accessibilityValue(detail)
+        }
     }
 }
 

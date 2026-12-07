@@ -26,24 +26,35 @@ daemon build separately when upgrading (for this development setup,
 Run `macos-ui/test.sh` for state-decoding, identity association, updated discovery records, fingerprints, and latency parser checks.
 Run `macos-ui/test-discovery.sh` for live Bonjour invitation/progress/cancellation updates; it publishes two temporary test advertisements without authorizing input.
 
-## Litra Glow power
+## Litra Glow power, brightness and color temperature
 
 Open the Lan Mouse menu bar and use **Litra Glow** to turn the light connected
-to this Mac on or off. It works independently of the sharing service. Connect
-one Litra Glow by USB; an unplugged light shows **Not connected**. The switch
-reads the light's actual power state when the menu opens and every two seconds
-while visible, including changes made with its physical button or Logitech's app.
-USB failures show an explanation and are retried while the menu stays open.
+to this Mac on or off, and the **Brightness** and **Color Temperature** sliders
+below the switch to adjust it. It works independently of the sharing service.
+Connect one Litra Glow by USB; an unplugged light shows **Not connected** and
+no sliders. The controls read the light's actual power, brightness and color
+temperature when the menu opens and every two seconds while visible, including
+changes made with its physical buttons or Logitech's app. USB failures show an
+explanation and are retried while the menu stays open.
+
+The sliders use the ranges the light reports. If it does not report them, they
+use the Litra Glow's published ranges: 20 to 250 lumens, shown as 0 to 100%,
+and 2700 K to 6500 K in steps of 100 K. Values outside the range are clamped.
+While a slider is dragged the light receives one request at a time, always with
+the newest value. The sliders stay available while the light is off and show
+what the light reports back.
 
 This uses macOS's built-in USB HID support, with no extra utility or G HUB
-installation required. Brightness and color temperature stay at their existing
-settings. Power control is local and manual; moving between computers or quitting
-the control panel does not change the light's power. This integration supports
-Litra Glow only, with one connected light.
+installation required. Control is local and manual; moving between computers or
+quitting the control panel does not change the light's power, brightness or
+color temperature. This integration supports Litra Glow only, with one
+connected light.
 
 From the repository root, run `sh macos-ui/test-litra.sh` for protocol checks.
-Add `--read` to check a connected light without changing power, or `--cycle`
-to switch it to the opposite state and restore its original power state.
+Add `--read` to print a connected light's power, brightness, color temperature
+and ranges without changing anything, `--cycle` to switch it to the opposite
+power state and restore the original, or `--adjust` to move brightness and
+color temperature to the far end of their ranges and restore the originals.
 
 ## Secure Input warning
 
