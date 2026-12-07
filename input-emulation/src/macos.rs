@@ -610,8 +610,14 @@ impl Emulation for MacOSEmulation {
                 }
             }
             Event::Trackpad(trackpad) => {
-                self.post_trackpad_event(&trackpad);
-                self.button_click_state = 0;
+                // replay only what a capturing Mac forwards
+                match trackpad.replayable() {
+                    Some(trackpad) => {
+                        self.post_trackpad_event(&trackpad);
+                        self.button_click_state = 0;
+                    }
+                    None => log::debug!("ignoring {trackpad}"),
+                }
             }
             Event::Keyboard(keyboard_event) => match keyboard_event {
                 KeyboardEvent::Key {

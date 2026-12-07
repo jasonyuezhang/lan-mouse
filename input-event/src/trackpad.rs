@@ -103,6 +103,24 @@ impl TrackpadEvent {
         })
     }
 
+    /// This event reduced to what a capturing Mac forwards, or `None` for a
+    /// type that is never forwarded. Receivers replay only this, so a peer
+    /// cannot post other event types (keys, system events) or set location,
+    /// source and type fields through the trackpad path.
+    pub fn replayable(&self) -> Option<Self> {
+        if !matches!(self.cg_type, CG_SCROLL_WHEEL | CG_GESTURE | CG_DOCK_GESTURE) {
+            return None;
+        }
+        let mut out = Self::new(self.cg_type);
+        for (field, value) in self.fields() {
+            if is_forwarded_field(self.cg_type, field) {
+                // cannot overflow: at most as many fields as `self`
+                let _ = out.push(field, value);
+            }
+        }
+        Some(out)
+    }
+
     fn integer(&self, field: u8) -> i64 {
         self.fields()
             .find_map(|(id, v)| match (id == field, v) {
@@ -169,6 +187,31 @@ mod tests {
             e.push(110 + i as u8, TrackpadValue::Integer(1)).unwrap();
         }
         assert_eq!(e.push(200, TrackpadValue::Integer(1)), Err(TooManyFields));
+    }
+
+    #[test]
+    fn only_forwarded_types_and_fields_are_replayable() {
+        // key down
+        assert_eq!(TrackpadEvent::new(10).replayable(), None);
+
+        let mut swipe = TrackpadEvent::new(CG_DOCK_GESTURE);
+        swipe.push(55, TrackpadValue::Integer(10)).unwrap(); // event type
+        swipe.push(124, TrackpadValue::Double(0.5)).unwrap();
+        swipe.push(0, TrackpadValue::Integer(0)).unwrap(); // truncated packet
+        swipe.push(132, TrackpadValue::Integer(2)).unwrap();
+        let fields: Vec<_> = swipe.replayable().unwrap().fields().collect();
+        assert_eq!(
+            fields,
+            [
+                (124, TrackpadValue::Double(0.5)),
+                (132, TrackpadValue::Integer(2)),
+            ]
+        );
+
+        let mut scroll = TrackpadEvent::new(CG_SCROLL_WHEEL);
+        scroll.push(96, TrackpadValue::Integer(-7)).unwrap();
+        scroll.push(99, TrackpadValue::Integer(2)).unwrap();
+        assert_eq!(scroll.replayable(), Some(scroll));
     }
 
     #[test]
