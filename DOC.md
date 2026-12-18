@@ -122,6 +122,22 @@ outside the previous bounds, and grace expiry without extending it on jitter.
 For hardware verification, toggle Sharing off/on, cross in both directions
 using each Mac's own mouse, then verify the four-modifier emergency release.
 
+## Getting input back
+
+A device forwarding its input keeps doing so until the peer hands control
+back. The peer normally does that by entering the device over its own
+connection, and also sends `Leave` over the incoming one. `Leave` is now sent
+even when the peer's own connection fails, so a one-way link (for example a
+peer dialing a stale address) no longer strands input on the sender. A failed
+outgoing connection also re-resolves the client's hostname: it was previously
+resolved only on activation, so a DHCP change kept the stale address.
+Both devices need the updated daemon for these two.
+
+The sender releases capture by itself on resuming from sleep (macOS and
+Linux), so opening the lid always gives the keyboard and pointer back. The
+release bind (default: left Ctrl+Shift+Meta+Alt, i.e. left
+Control+Shift+Command+Option on a Mac) remains the manual way out.
+
 ## Option shortcuts on macOS
 
 The macOS receiver preserves left/right Option key flags when posting keyboard

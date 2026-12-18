@@ -20,6 +20,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     sync::{Arc, RwLock},
+    time::{Duration, Instant},
 };
 use thiserror::Error;
 use tokio::{signal, sync::Notify};
@@ -70,7 +71,13 @@ pub struct Service {
     /// map from capture handle to connection info
     incoming_conn_info: HashMap<ClientHandle, Incoming>,
     next_trigger_handle: u64,
+    /// when a failed send last made us look a client up again
+    last_reresolve: HashMap<ClientHandle, Instant>,
 }
+
+/// Sends fail about once a second while a peer is unreachable; a new lookup
+/// aborts the running one, so give each lookup time to finish.
+const RERESOLVE_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 struct Incoming {
@@ -151,6 +158,7 @@ impl Service {
             capture_status: Default::default(),
             emulation_status: Default::default(),
             incoming_conn_info: Default::default(),
+            last_reresolve: Default::default(),
             incoming_conns: Default::default(),
             next_trigger_handle: 0,
         };
@@ -466,6 +474,19 @@ impl Service {
                 log::info!("left client {handle}");
                 let cmd = self.client_manager.get_leave_cmd(handle);
                 self.hooks.run(handle, HookState::Left, cmd);
+            }
+            // DHCP may have moved the peer since activation, the only other
+            // time its hostname is resolved
+            ICaptureEvent::PeerUnreachable(handle) => {
+                let now = Instant::now();
+                let due = self
+                    .last_reresolve
+                    .get(&handle)
+                    .is_none_or(|last| now.duration_since(*last) >= RERESOLVE_INTERVAL);
+                if due {
+                    self.last_reresolve.insert(handle, now);
+                    self.resolve(handle);
+                }
             }
         }
     }

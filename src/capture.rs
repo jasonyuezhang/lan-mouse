@@ -42,6 +42,8 @@ pub(crate) enum ICaptureEvent {
     /// the cursor is back on this device.
     ClientLeft(u64),
     SharingShortcutPressed(lan_mouse_ipc::SharingShortcut),
+    /// Sending to this client failed: its addresses may have changed.
+    PeerUnreachable(CaptureHandle),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,6 +234,39 @@ const ENTER_BACKOFF: Duration = Duration::from_millis(1000);
 /// peer is asleep, offline or its emulation is stuck.
 const ACK_TIMEOUT: Duration = Duration::from_millis(1500);
 
+/// How often an engaged capture checks whether this machine slept.
+const RESUME_CHECK: Duration = Duration::from_secs(1);
+
+/// Handles whose [`ICaptureEvent::CaptureBegin`] a crossing at `handle`
+/// announces.
+///
+/// A crossing fans out to every capture at that edge, but a failed outgoing
+/// `Enter` releases the capture and discards the rest of the fan-out. The
+/// outgoing client therefore announces the incoming peers at its edge itself:
+/// a peer controlling this device must be told to release it even when we
+/// cannot open our own connection to that peer.
+fn begin_targets(
+    captures: &[(CaptureHandle, Position, CaptureType, KeyMap)],
+    handle: CaptureHandle,
+) -> Vec<CaptureHandle> {
+    let Some(&(_, pos, capture_type, _)) = captures.iter().find(|(h, ..)| *h == handle) else {
+        return vec![];
+    };
+    let at_edge = |wanted: CaptureType| {
+        captures
+            .iter()
+            .filter(move |(h, p, t, _)| *h != handle && *p == pos && *t == wanted)
+            .map(|(h, ..)| *h)
+    };
+    match capture_type {
+        CaptureType::Default => std::iter::once(handle)
+            .chain(at_edge(CaptureType::EnterOnly))
+            .collect(),
+        CaptureType::EnterOnly if at_edge(CaptureType::Default).next().is_some() => vec![],
+        CaptureType::EnterOnly => vec![handle],
+    }
+}
+
 impl CaptureTask {
     fn add_capture(
         &mut self,
@@ -391,11 +426,22 @@ impl CaptureTask {
         &mut self,
         capture: &mut InputCapture,
     ) -> Result<(), InputCaptureError> {
+        let mut resume = crate::suspend::ResumeDetector::new();
+        let mut resume_check = tokio::time::interval(RESUME_CHECK);
+        resume_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 event = capture.next() => match event {
                     Some(event) => self.handle_capture_event(capture, event?).await?,
                     None => return Ok(()),
+                },
+                // Whoever opens the lid expects this machine's own input,
+                // whatever the peer it was forwarding to can still do.
+                _ = resume_check.tick() => {
+                    if resume.resumed() && self.active_client.is_some() {
+                        log::warn!("releasing capture: system resumed from sleep");
+                        self.release_capture(capture).await?;
+                    }
                 },
                 (handle, event) = self.conn.recv() => {
                     if let Some(active) = self.active_client {
@@ -511,9 +557,11 @@ impl CaptureTask {
         }
 
         if matches!(event, CaptureEvent::Begin { .. }) {
-            self.event_tx
-                .send(ICaptureEvent::CaptureBegin(handle))
-                .expect("channel closed");
+            for target in begin_targets(&self.captures, handle) {
+                self.event_tx
+                    .send(ICaptureEvent::CaptureBegin(target))
+                    .expect("channel closed");
+            }
         }
 
         // enter only capture (for incoming connections)
@@ -607,6 +655,9 @@ impl CaptureTask {
             debounce!(PREV_LOG, DUR, log::warn!("releasing capture: {e}"));
             self.enter_backoff
                 .insert(handle, Instant::now() + ENTER_BACKOFF);
+            self.event_tx
+                .send(ICaptureEvent::PeerUnreachable(handle))
+                .expect("channel closed");
             // full release, not just the barrier: the cursor is back here, so
             // the leave hook must run. `active_client` is taken on the first
             // failure, later ones while the peer stays unreachable are cheap.
@@ -799,9 +850,26 @@ impl<T> Drop for DropGuard<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{KeyMap, State, remap_modifier_mask};
+    use super::{CaptureType, KeyMap, State, begin_targets, remap_modifier_mask};
+    use input_capture::Position as Edge;
     use input_event::scancode::Linux::*;
     use lan_mouse_proto::{Position, ProtoEvent};
+
+    #[test]
+    fn outgoing_crossing_announces_incoming_peers_at_its_edge() {
+        let captures = [
+            (0, Edge::Right, CaptureType::Default, KeyMap::new()),
+            (7, Edge::Right, CaptureType::EnterOnly, KeyMap::new()),
+            (8, Edge::Left, CaptureType::EnterOnly, KeyMap::new()),
+        ];
+        // the outgoing client speaks for the incoming peer at its edge, so a
+        // failed Enter that releases the capture cannot swallow its Leave
+        assert_eq!(begin_targets(&captures, 0), vec![0, 7]);
+        assert_eq!(begin_targets(&captures, 7), Vec::<u64>::new());
+        // nothing outgoing at the left edge: the incoming peer speaks for itself
+        assert_eq!(begin_targets(&captures, 8), vec![8]);
+        assert_eq!(begin_targets(&captures, 9), Vec::<u64>::new());
+    }
 
     #[test]
     fn swapping_ctrl_and_meta_moves_modifier_bits() {

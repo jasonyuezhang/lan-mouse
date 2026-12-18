@@ -11,6 +11,7 @@ mod hooks;
 mod listen;
 pub mod service;
 mod sharing_shortcut;
+mod suspend;
 
 #[cfg(target_os = "macos")]
 mod mouse_profile;
