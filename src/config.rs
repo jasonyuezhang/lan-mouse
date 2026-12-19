@@ -72,6 +72,7 @@ struct ConfigToml {
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
+    suspend_universal_control: Option<bool>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
@@ -153,6 +154,10 @@ struct Args {
     /// path to non-default certificate location
     #[arg(long)]
     cert_path: Option<PathBuf>,
+
+    /// suspend Apple Universal Control while the daemon runs (macOS, default true)
+    #[arg(long)]
+    suspend_universal_control: Option<bool>,
 
     /// subcommands
     #[command(subcommand)]
@@ -577,6 +582,17 @@ impl Config {
             .unwrap_or(Vec::from_iter(DEFAULT_RELEASE_KEYS.iter().cloned()))
     }
 
+    /// whether to suspend Apple Universal Control while the daemon runs (macOS)
+    pub fn suspend_universal_control(&self) -> bool {
+        self.args
+            .suspend_universal_control
+            .or(self
+                .config_toml
+                .as_ref()
+                .and_then(|c| c.suspend_universal_control))
+            .unwrap_or(true)
+    }
+
     /// set configured clients
     pub fn set_clients(&mut self, clients: Vec<ConfigClient>) {
         if self.config_toml.is_none() {
@@ -742,5 +758,33 @@ ips = ["192.168.68.57", "10.20.20.2"]
         let original = parsed.clients.unwrap().remove(0);
         let saved: TomlClient = ConfigClient::from(original.clone()).into();
         assert_eq!(saved.ips, original.ips);
+    }
+
+    #[test]
+    fn suspend_universal_control_defaults_on_and_can_be_overridden() {
+        let config = |args: &[&str], toml_src: &str| {
+            let (_, watch_rx) = tokio::sync::mpsc::channel(1);
+            Config {
+                args: Args::parse_from(args),
+                cert_path: PathBuf::from("identity.pem"),
+                config_path: PathBuf::from("config.toml"),
+                config_dir: PathBuf::from("."),
+                config_toml: Some(toml::from_str(toml_src).unwrap()),
+                watcher: RecommendedWatcher::new(|_| {}, notify::Config::default()).unwrap(),
+                watch_rx,
+            }
+        };
+        assert!(config(&["lan-mouse"], "").suspend_universal_control());
+        let disabled = config(&["lan-mouse"], "suspend_universal_control = false");
+        assert!(!disabled.suspend_universal_control());
+        let saved = toml_edit::ser::to_string_pretty(disabled.config_toml.as_ref().unwrap());
+        assert!(saved.unwrap().contains("suspend_universal_control = false"));
+        assert!(
+            config(
+                &["lan-mouse", "--suspend-universal-control", "true"],
+                "suspend_universal_control = false"
+            )
+            .suspend_universal_control()
+        );
     }
 }

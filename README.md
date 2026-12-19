@@ -340,6 +340,13 @@ the original preference across restarts in `universal-control-restore.json`
 beside its configuration. After a forced termination, restoration happens when
 the daemon next starts and stops normally.
 
+To keep Universal Control available (for example, to an iPad) while Lan Mouse
+shares with other machines, set `suspend_universal_control = false` in
+`config.toml` (or pass `--suspend-universal-control false`) and restart the
+daemon. Lan Mouse then leaves the Universal Control setting alone, restoring a
+setting it saved earlier if one is still pending. Avoid assigning the same
+screen edge to both.
+
 <details>
     <summary>Gtk Frontend</summary>
 
