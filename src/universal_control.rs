@@ -15,31 +15,21 @@ pub(crate) struct UniversalControl {
 }
 
 impl UniversalControl {
-    pub(crate) fn suspend(path: PathBuf) -> Self {
+    /// Suspends Universal Control until [`Self::restore`] when `suspend` is
+    /// set; otherwise only restores a preference left by an earlier run.
+    pub(crate) fn start(path: PathBuf, suspend: bool) -> Self {
         let (stop, stopped) = mpsc::channel();
         // Preferences and the durable restoration record do not run on the
         // input task. Dropping the owner also restores on an unwinding exit.
         let task = tokio::task::spawn_blocking(move || {
-            let mut lease = match PreferenceLease::load(path, SystemPreferences) {
+            let lease = match PreferenceLease::load(path, SystemPreferences) {
                 Ok(lease) => lease,
                 Err(e) => {
                     log::warn!("cannot manage Universal Control: {e}");
                     return;
                 }
             };
-            loop {
-                if let Err(e) = lease.suspend() {
-                    log::warn!("could not suspend Universal Control: {e}");
-                }
-                if stopped.recv_timeout(Duration::from_secs(2))
-                    != Err(mpsc::RecvTimeoutError::Timeout)
-                {
-                    break;
-                }
-            }
-            if let Err(e) = lease.restore() {
-                log::warn!("could not restore Universal Control; saved preference retained: {e}");
-            }
+            manage(lease, suspend, &stopped);
         });
         Self {
             stop: Some(stop),
@@ -59,6 +49,30 @@ impl Drop for UniversalControl {
     fn drop(&mut self) {
         self.stop.take();
     }
+}
+
+fn manage<P: Preferences>(
+    mut lease: PreferenceLease<P>,
+    suspend: bool,
+    stopped: &mpsc::Receiver<()>,
+) -> PreferenceLease<P> {
+    if suspend {
+        loop {
+            if let Err(e) = lease.suspend() {
+                log::warn!("could not suspend Universal Control: {e}");
+            }
+            if stopped.recv_timeout(Duration::from_secs(2)) != Err(mpsc::RecvTimeoutError::Timeout)
+            {
+                break;
+            }
+        }
+    } else {
+        log::info!("Universal Control suspension disabled (suspend_universal_control = false)");
+    }
+    if let Err(e) = lease.restore() {
+        log::warn!("could not restore Universal Control; saved preference retained: {e}");
+    }
+    lease
 }
 
 trait Preferences {
@@ -247,5 +261,35 @@ mod tests {
         lease.preferences.value = Some(false);
         lease.restore().unwrap();
         assert_eq!(lease.preferences.value, Some(false));
+    }
+
+    #[test]
+    fn disabled_suspension_restores_a_pending_record_without_suspending() {
+        let mut first = lease(Some(false));
+        first.suspend().unwrap();
+        let restarted = PreferenceLease::load(first.path.clone(), first.preferences).unwrap();
+        let (_stop, stopped) = mpsc::channel();
+        let lease = manage(restarted, false, &stopped);
+        assert_eq!(lease.preferences.value, Some(false));
+        assert!(!lease.path.exists());
+    }
+
+    #[test]
+    fn disabled_suspension_leaves_the_preference_alone() {
+        for original in [None, Some(false), Some(true)] {
+            let (_stop, stopped) = mpsc::channel();
+            let lease = manage(lease(original), false, &stopped);
+            assert_eq!(lease.preferences.value, original);
+            assert!(!lease.path.exists());
+        }
+    }
+
+    #[test]
+    fn enabled_suspension_disables_until_stopped_then_restores() {
+        let (stop, stopped) = mpsc::channel();
+        drop(stop);
+        let lease = manage(lease(Some(false)), true, &stopped);
+        assert_eq!(lease.preferences.value, Some(false));
+        assert!(!lease.path.exists());
     }
 }

@@ -6,6 +6,10 @@ release_bind = [ "KeyA", "KeyS", "KeyD", "KeyF" ]
 # optional port (defaults to 4242)
 port = 4242
 
+# macOS: suspend Apple Universal Control while the daemon runs (defaults to true).
+# Set to false to use Universal Control (e.g. with an iPad) alongside Lan Mouse.
+suspend_universal_control = true
+
 # list of authorized tls certificate fingerprints that
 # are accepted for incoming traffic
 [authorized_fingerprints]

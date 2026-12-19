@@ -167,10 +167,11 @@ impl Service {
 
     pub async fn run(&mut self) -> Result<(), ServiceError> {
         #[cfg(target_os = "macos")]
-        let universal_control = crate::universal_control::UniversalControl::suspend(
+        let universal_control = crate::universal_control::UniversalControl::start(
             self.config
                 .config_path()
                 .with_file_name("universal-control-restore.json"),
+            self.config.suspend_universal_control(),
         );
         let active = self.client_manager.active_clients();
         for handle in active.iter() {
