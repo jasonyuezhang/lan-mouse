@@ -466,9 +466,16 @@ peer's direct Ethernet address first and its Wi-Fi address second.
 
 If the active link fails, the existing heartbeat detects the failure and the
 next connection attempt uses this preference again. Switching is not seamless:
-you may need to move the pointer back across the screen edge. Plugging Ethernet
-in while Wi-Fi is already connected does not migrate that live connection;
-reconnect to apply the preference. Keep Wi-Fi enabled for internet access when
+you may need to move the pointer back across the screen edge.
+
+A connection that answers pings slower than a wired link does (3 ms or more)
+keeps looking for a better address of the same peer: every 30 seconds it
+resolves the peer's hostname again and tries its other addresses, and it moves
+to one that answers at least twice as fast. The move happens only while the
+pointer is on this machine, so plugging Ethernet in while Wi-Fi is connected,
+or a wired address that is announced late, takes effect within about a minute
+of returning the pointer. Over Wi-Fi, scrolling and trackpad gestures stutter
+long before the pointer does. Keep Wi-Fi enabled for internet access when
 using a direct cable, and leave the direct Ethernet interface's gateway blank.
 
 Where `left` can be either `left`, `right`, `top` or `bottom`.
