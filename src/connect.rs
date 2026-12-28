@@ -173,6 +173,24 @@ fn clearly_faster(candidate: Duration, current: Duration) -> bool {
     candidate * 2 <= current
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Probe {
+    /// the interval has passed: probe, and resolve the hostname again
+    Due,
+    /// an address turned up that the last probe did not know: try it at once
+    NewAddress,
+    Wait,
+}
+
+fn next_probe(last: Option<&(Instant, Vec<SocketAddr>)>, addrs: &[SocketAddr]) -> Probe {
+    match last {
+        Some((at, _)) if at.elapsed() >= PROBE_INTERVAL => Probe::Due,
+        Some((_, tried)) if addrs.iter().any(|addr| !tried.contains(addr)) => Probe::NewAddress,
+        Some(_) => Probe::Wait,
+        None => Probe::Due,
+    }
+}
+
 /// Connect to `addrs` and keep the first connection that answers pings
 /// clearly faster than `current`.
 async fn find_faster_path(
@@ -250,8 +268,8 @@ pub(crate) struct LanMouseConnection {
     pings: Rc<RefCell<Pings>>,
     /// faster connections found in the background, not yet in use
     faster: Rc<RefCell<HashMap<ClientHandle, FasterPath>>>,
-    /// when each client's other addresses were last probed
-    probed: RefCell<HashMap<ClientHandle, Instant>>,
+    /// when each client's other addresses were last probed, and which
+    probed: RefCell<HashMap<ClientHandle, (Instant, Vec<SocketAddr>)>>,
 }
 
 impl LanMouseConnection {
@@ -306,15 +324,6 @@ impl LanMouseConnection {
             let Some(round_trip) = round_trip.filter(|r| *r >= SLOW_ROUND_TRIP) else {
                 continue;
             };
-            let due = self
-                .probed
-                .borrow()
-                .get(&handle)
-                .is_none_or(|at| at.elapsed() >= PROBE_INTERVAL);
-            if !due {
-                continue;
-            }
-            slow.push(handle);
             let addrs: Vec<SocketAddr> = self
                 .client_manager
                 .get_ips(handle)
@@ -323,11 +332,20 @@ impl LanMouseConnection {
                 .filter(|ip| *ip != active.ip())
                 .map(|ip| SocketAddr::new(ip, active.port()))
                 .collect();
-            // nothing to try until its other addresses resolve
+            let last = self.probed.borrow().get(&handle).cloned();
+            let probe = next_probe(last.as_ref(), &addrs);
+            let at = match (probe, last) {
+                (Probe::Wait, _) => continue,
+                (Probe::NewAddress, Some((at, _))) => at,
+                _ => {
+                    slow.push(handle);
+                    Instant::now()
+                }
+            };
+            self.probed.borrow_mut().insert(handle, (at, addrs.clone()));
             if addrs.is_empty() {
                 continue;
             }
-            self.probed.borrow_mut().insert(handle, Instant::now());
             log::debug!("client ({handle}) @ {active} answers in {round_trip:?}, trying {addrs:?}");
             let (cert, faster) = (self.cert.clone(), self.faster.clone());
             spawn_local(async move {
@@ -1016,6 +1034,22 @@ mod faster_path_tests {
         assert!(clearly_faster(Duration::from_micros(400), ms(7)));
         assert!(!clearly_faster(ms(5), ms(7)));
         assert!(!clearly_faster(ms(7), ms(7)));
+    }
+
+    #[test]
+    fn a_late_address_is_probed_without_waiting_for_the_interval() {
+        let wired: SocketAddr = "169.254.127.94:4242".parse().unwrap();
+        let other: SocketAddr = "10.0.0.2:4242".parse().unwrap();
+        assert_eq!(next_probe(None, &[]), Probe::Due);
+        let last = (Instant::now(), vec![other]);
+        assert_eq!(next_probe(Some(&last), &[other]), Probe::Wait);
+        assert_eq!(next_probe(Some(&last), &[other, wired]), Probe::NewAddress);
+        if let Some(long_ago) = Instant::now().checked_sub(PROBE_INTERVAL) {
+            assert_eq!(
+                next_probe(Some(&(long_ago, vec![other])), &[other]),
+                Probe::Due
+            );
+        }
     }
 
     #[test]
