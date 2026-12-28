@@ -100,6 +100,12 @@ scroll and never see gestures, so mixed setups are unaffected. Run
 sharing paused to confirm the local Mac accepts recreated events; its last step
 switches one Space over and back.
 
+Mouse wheel notches take the same path, marked by a zero continuous flag (field
+88). macOS rounds the line delta of a notch to at least one line, so only the
+point and fixed-point deltas tell a slow notch from a fast one. The mouse engine
+sizes zoom steps from the point delta; without it every slow notch zoomed as far
+as ten points. Other peers still receive whole lines (`AxisDiscrete120`).
+
 Scroll direction: replayed trackpad scrolling is a copy of the sender's events,
 so it follows the **sending** Mac's Natural Scrolling setting. Wheel (line)
 scrolling and the pixel-scroll fallback use the direction-neutral wire

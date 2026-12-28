@@ -105,6 +105,27 @@ fn natural_scroll_enabled(key: &CFString) -> bool {
     key_exists_and_valid == 0 || value != 0
 }
 
+/// The CGEvent a peer captured, built from this Mac's event source.
+fn cg_event_from(source: &CGEventSource, trackpad: &TrackpadEvent) -> Option<CGEvent> {
+    /// `kCGEventType`-like private field used to set types CGEventType
+    /// cannot represent (gesture 29, dock gesture 30).
+    const EVENT_TYPE_FIELD: u32 = 55;
+    let event = if trackpad.cg_type() == CG_SCROLL_WHEEL {
+        CGEvent::new_scroll_event(source.clone(), ScrollEventUnit::PIXEL, 2, 0, 0, 0)
+    } else {
+        CGEvent::new(source.clone())
+            .inspect(|e| e.set_integer_value_field(EVENT_TYPE_FIELD, trackpad.cg_type().into()))
+    }
+    .ok()?;
+    for (field, value) in trackpad.fields() {
+        match value {
+            TrackpadValue::Integer(v) => event.set_integer_value_field(field.into(), v),
+            TrackpadValue::Double(v) => event.set_double_value_field(field.into(), v),
+        }
+    }
+    Some(event)
+}
+
 unsafe impl Send for MacOSEmulation {}
 
 impl MacOSEmulation {
@@ -150,33 +171,20 @@ impl MacOSEmulation {
             self.dock_swipe.post(&self.event_source, trackpad);
             return;
         }
-        /// `kCGEventType`-like private field used to set types CGEventType
-        /// cannot represent (gesture 29, dock gesture 30).
-        const EVENT_TYPE_FIELD: u32 = 55;
-        let event = if trackpad.cg_type() == CG_SCROLL_WHEEL {
-            CGEvent::new_scroll_event(
-                self.event_source.clone(),
-                ScrollEventUnit::PIXEL,
-                2,
-                0,
-                0,
-                0,
+        let event = if trackpad.is_wheel() {
+            // like a wheel attached to this Mac, follow its scroll direction
+            let natural = natural_scroll_enabled(&self.natural_scroll_key);
+            cg_event_from(
+                &self.event_source,
+                &trackpad.with_natural_scrolling(natural),
             )
         } else {
-            CGEvent::new(self.event_source.clone())
-                .inspect(|e| e.set_integer_value_field(EVENT_TYPE_FIELD, trackpad.cg_type().into()))
+            cg_event_from(&self.event_source, trackpad)
         };
-        let Ok(event) = event else {
-            log::warn!("could not create {trackpad}");
-            return;
-        };
-        for (field, value) in trackpad.fields() {
-            match value {
-                TrackpadValue::Integer(v) => event.set_integer_value_field(field.into(), v),
-                TrackpadValue::Double(v) => event.set_double_value_field(field.into(), v),
-            }
+        match event {
+            Some(event) => self.post_pointer_event(&event),
+            None => log::warn!("could not create {trackpad}"),
         }
-        self.post_pointer_event(&event);
     }
 
     fn get_mouse_location(&self) -> Option<CGPoint> {
@@ -1093,6 +1101,35 @@ mod repeat_tests {
         assert_eq!(to_cgevent_flags(mods.get()).bits(), 0x80040);
         update_modifiers(&mods, scancode::Linux::KeyRightalt as u32, 0);
         assert!(to_cgevent_flags(mods.get()).is_empty());
+    }
+
+    #[test]
+    fn wheel_notches_keep_their_native_deltas() {
+        let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+        // macOS reports one line for all of these
+        for points in [1i64, 3, 12, 19] {
+            let mut wheel = TrackpadEvent::new(CG_SCROLL_WHEEL);
+            for (field, value) in [
+                (11, TrackpadValue::Integer(-1)),
+                (88, TrackpadValue::Integer(0)),
+                (93, TrackpadValue::Double(points as f64 / -10.0)),
+                (96, TrackpadValue::Integer(-points)),
+                (137, TrackpadValue::Integer(1)),
+            ] {
+                wheel.push(field, value).unwrap();
+            }
+            let event = cg_event_from(&source, &wheel).unwrap();
+            let integer = |field| event.get_integer_value_field(field);
+            assert_eq!(integer(EventField::SCROLL_WHEEL_EVENT_IS_CONTINUOUS), 0);
+            assert_eq!(integer(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1), -1);
+            assert_eq!(
+                integer(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1),
+                -points
+            );
+            let fixed = event
+                .get_double_value_field(EventField::SCROLL_WHEEL_EVENT_FIXED_POINT_DELTA_AXIS_1);
+            assert!((fixed + points as f64 / 10.0).abs() < 1e-4, "{fixed}");
+        }
     }
 
     #[test]
