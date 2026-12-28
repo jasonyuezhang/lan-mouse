@@ -14,7 +14,7 @@ use core_graphics::{
     base::{CGError, kCGErrorSuccess},
     display::{CGDisplay, CGPoint},
     event::{
-        CGEvent, CGEventField, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions,
+        CGEvent, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions,
         CGEventTapPlacement, CGEventTapProxy, CGEventType, CGMouseButton, CallbackResult,
         EventField,
     },
@@ -581,46 +581,14 @@ fn get_events(
             })))
         }
         CGEventType::ScrollWheel => {
-            // macOS scroll deltas use the opposite sign convention
-            // from evdev when Natural Scrolling is OFF. When it is ON
-            // the system already negates the deltas, matching evdev.
-            // Field 137 = isDirectionInvertedFromDevice (non-zero when
-            // Natural Scrolling is active).
-            const DIRECTION_INVERTED_FROM_DEVICE: CGEventField = 137;
-            let natural = ev.get_integer_value_field(DIRECTION_INVERTED_FROM_DEVICE) != 0;
-            let sign: i64 = if natural { 1 } else { -1 };
-
-            if ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_IS_CONTINUOUS) != 0 {
-                // Keep scroll/momentum phases for a Mac peer; the sender
-                // downgrades this to pixel Axis events for anyone else and
-                // applies the wire sign there, from the forwarded field 137.
-                result.push(CaptureEvent::Input(Event::Trackpad(
-                    trackpad::trackpad_event(input_event::trackpad::CG_SCROLL_WHEEL, ev),
-                )));
-            } else {
-                // line based scrolling
-                const LINES_PER_STEP: i32 = 3;
-                const V120_STEPS_PER_LINE: i32 = 120 / LINES_PER_STEP;
-                let v =
-                    sign * ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1);
-                let h =
-                    sign * ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2);
-                if v != 0 {
-                    result.push(CaptureEvent::Input(Event::Pointer(
-                        PointerEvent::AxisDiscrete120 {
-                            axis: 0, // Vertical
-                            value: V120_STEPS_PER_LINE * v as i32,
-                        },
-                    )));
-                }
-                if h != 0 {
-                    result.push(CaptureEvent::Input(Event::Pointer(
-                        PointerEvent::AxisDiscrete120 {
-                            axis: 1, // Horizontal
-                            value: V120_STEPS_PER_LINE * h as i32,
-                        },
-                    )));
-                }
+            // Keep the native deltas and scroll/momentum phases for a Mac peer;
+            // the sender downgrades this to Axis events for anyone else and
+            // applies the wire sign there, from the forwarded field 137.
+            // The line delta of a wheel alone is not enough: macOS rounds it,
+            // so a slow and a much faster notch both report one line.
+            let scroll = trackpad::trackpad_event(input_event::trackpad::CG_SCROLL_WHEEL, ev);
+            if !scroll.is_wheel() || scroll.has_scroll_delta() {
+                result.push(CaptureEvent::Input(Event::Trackpad(scroll)));
             }
         }
         _ => (),
@@ -1224,6 +1192,7 @@ bitflags! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core_graphics::event::ScrollEventUnit;
 
     #[test]
     fn repeated_release_and_shutdown_balance_one_cursor_hide() {
@@ -1239,6 +1208,43 @@ mod tests {
         }
         assert_eq!(calls, [true, false, true, false]);
         assert!(!cursor.hidden);
+    }
+
+    fn captured_wheel(line: i64, point: i64) -> Vec<CaptureEvent> {
+        let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+        let event = CGEvent::new_scroll_event(source, ScrollEventUnit::LINE, 1, 0, 0, 0).unwrap();
+        event.set_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1, line);
+        event.set_double_value_field(
+            EventField::SCROLL_WHEEL_EVENT_FIXED_POINT_DELTA_AXIS_1,
+            point as f64 / 10.0,
+        );
+        event.set_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1, point);
+        let mut events = vec![];
+        get_events(
+            &CGEventType::ScrollWheel,
+            &event,
+            &mut events,
+            &mut XMods::empty(),
+        )
+        .unwrap();
+        events
+    }
+
+    #[test]
+    fn wheel_notches_of_one_line_stay_distinguishable() {
+        for point in [1, 3, 19] {
+            let events = captured_wheel(1, point);
+            let [CaptureEvent::Input(Event::Trackpad(wheel))] = events[..] else {
+                panic!("{events:?}");
+            };
+            assert!(wheel.is_wheel());
+            assert!(
+                wheel.fields().any(
+                    |field| field == (96, input_event::trackpad::TrackpadValue::Integer(point))
+                )
+            );
+        }
+        assert!(captured_wheel(0, 0).is_empty());
     }
 
     #[test]

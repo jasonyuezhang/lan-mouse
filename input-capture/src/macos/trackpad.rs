@@ -17,7 +17,10 @@ use core_graphics::{event::CGEvent, sys::CGEventRef};
 use foreign_types::ForeignType;
 use input_event::{
     Event,
-    trackpad::{CG_DOCK_GESTURE, CG_GESTURE, TrackpadEvent, TrackpadValue, is_forwarded_field},
+    trackpad::{
+        CG_DOCK_GESTURE, CG_GESTURE, CG_SCROLL_WHEEL, SCROLL_IS_CONTINUOUS, TrackpadEvent,
+        TrackpadValue, is_forwarded_field,
+    },
 };
 use libc::c_void;
 use std::{mem::ManuallyDrop, ptr, sync::Arc};
@@ -33,7 +36,10 @@ pub(super) fn trackpad_event(cg_type: u8, ev: &CGEvent) -> TrackpadEvent {
         }
         let i = ev.get_integer_value_field(field.into());
         let d = ev.get_double_value_field(field.into());
-        if i == 0 && d == 0.0 {
+        // The receiver starts from a continuous event, so a wheel has to say
+        // that it is not one.
+        let wheel_marker = cg_type == CG_SCROLL_WHEEL && field == SCROLL_IS_CONTINUOUS;
+        if i == 0 && d == 0.0 && !wheel_marker {
             continue;
         }
         // Each getter converts from the field's stored kind; a fractional

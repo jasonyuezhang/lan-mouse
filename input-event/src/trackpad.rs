@@ -22,12 +22,28 @@ pub const CG_GESTURE: u8 = 29;
 /// Dock-control gesture: Spaces, Mission Control, App Exposé, Launchpad.
 pub const CG_DOCK_GESTURE: u8 = 30;
 
+/// `kCGScrollWheelEventIsContinuous`: zero for the notches of a mouse wheel.
+/// Forwarded even when zero, see [`TrackpadEvent::is_wheel`].
+pub const SCROLL_IS_CONTINUOUS: u8 = 88;
+/// `isDirectionInvertedFromDevice`: non-zero when Natural Scrolling shaped the
+/// deltas of a scroll event.
+pub const SCROLL_INVERTED_FROM_DEVICE: u8 = 137;
+/// Line, fixed-point and point deltas of a scroll event, vertical then
+/// horizontal.
+const SCROLL_DELTAS: [u8; 6] = [
+    SCROLL_LINE_DELTA_AXIS_1,
+    SCROLL_LINE_DELTA_AXIS_2,
+    93,
+    94,
+    SCROLL_POINT_DELTA_AXIS_1,
+    SCROLL_POINT_DELTA_AXIS_2,
+];
+/// `kCGScrollWheelEventDeltaAxis1` / `Axis2`.
+const SCROLL_LINE_DELTA_AXIS_1: u8 = 11;
+const SCROLL_LINE_DELTA_AXIS_2: u8 = 12;
 /// `kCGScrollWheelEventPointDeltaAxis1` / `Axis2`.
 const SCROLL_POINT_DELTA_AXIS_1: u8 = 96;
 const SCROLL_POINT_DELTA_AXIS_2: u8 = 97;
-/// `isDirectionInvertedFromDevice`: non-zero when Natural Scrolling shaped the
-/// deltas of a scroll event.
-const SCROLL_INVERTED_FROM_DEVICE: u8 = 137;
 
 /// Fields that carry gesture/scroll payload. Everything else (location,
 /// timestamp, window and source-process ids, user data) belongs to the
@@ -124,30 +140,82 @@ impl TrackpadEvent {
         Some(out)
     }
 
-    fn integer(&self, field: u8) -> i64 {
-        self.fields()
-            .find_map(|(id, v)| match (id == field, v) {
-                (true, TrackpadValue::Integer(v)) => Some(v),
-                (true, TrackpadValue::Double(v)) => Some(v as i64),
-                _ => None,
-            })
-            .unwrap_or(0)
+    fn get(&self, field: u8) -> Option<i64> {
+        self.fields().find_map(|(id, v)| match (id == field, v) {
+            (true, TrackpadValue::Integer(v)) => Some(v),
+            (true, TrackpadValue::Double(v)) => Some(v as i64),
+            _ => None,
+        })
     }
 
-    /// Pixel scroll for peers without the trackpad capability. Gestures have
-    /// no portable equivalent and yield nothing.
+    fn integer(&self, field: u8) -> i64 {
+        self.get(field).unwrap_or(0)
+    }
+
+    /// Whether this is a notch of a mouse wheel rather than trackpad scrolling.
+    pub fn is_wheel(&self) -> bool {
+        self.cg_type == CG_SCROLL_WHEEL && self.get(SCROLL_IS_CONTINUOUS) == Some(0)
+    }
+
+    /// Whether any scroll delta is set.
+    pub fn has_scroll_delta(&self) -> bool {
+        self.fields()
+            .any(|(field, _)| SCROLL_DELTAS.contains(&field))
+    }
+
+    /// This scroll event with its direction made to match `natural`, the
+    /// Natural Scrolling setting of the receiving Mac.
+    pub fn with_natural_scrolling(&self, natural: bool) -> Self {
+        if (self.integer(SCROLL_INVERTED_FROM_DEVICE) != 0) == natural {
+            return *self;
+        }
+        let mut out = Self::new(self.cg_type);
+        let direction = (
+            SCROLL_INVERTED_FROM_DEVICE,
+            TrackpadValue::Integer(natural.into()),
+        );
+        let deltas = self
+            .fields()
+            .filter(|(field, _)| *field != SCROLL_INVERTED_FROM_DEVICE)
+            .map(|(field, value)| match value {
+                _ if !SCROLL_DELTAS.contains(&field) => (field, value),
+                TrackpadValue::Integer(v) => (field, TrackpadValue::Integer(-v)),
+                TrackpadValue::Double(v) => (field, TrackpadValue::Double(-v)),
+            });
+        for (field, value) in deltas.chain([direction]) {
+            // Capture never fills an event, so the direction always fits.
+            let _ = out.push(field, value);
+        }
+        out
+    }
+
+    /// Scroll for peers without the trackpad capability: lines for a wheel,
+    /// pixels for a trackpad. Gestures have no portable equivalent and yield
+    /// nothing.
     ///
-    /// The values follow the wire convention of [`PointerEvent::Axis`], the
-    /// same as the macOS capture of a plain continuous scroll: point deltas
+    /// Wheel lines follow the wire convention of
+    /// [`PointerEvent::AxisDiscrete120`], which is the opposite of the pixel
+    /// one.
+    ///
+    /// The pixel values follow the wire convention of [`PointerEvent::Axis`],
+    /// the same as the macOS capture of a plain continuous scroll: point deltas
     /// are negated when Natural Scrolling was on at the capturing Mac, so the
     /// receiver can apply its own scroll direction.
     pub fn scroll_fallback(&self) -> impl Iterator<Item = PointerEvent> {
+        const LINES_PER_STEP: i32 = 3;
+        const V120_STEPS_PER_LINE: i32 = 120 / LINES_PER_STEP;
+        let wheel = self.is_wheel();
         let sign = if self.integer(SCROLL_INVERTED_FROM_DEVICE) != 0 {
             -1
         } else {
             1
         };
-        let (v, h) = if self.cg_type == CG_SCROLL_WHEEL {
+        let (v, h) = if wheel {
+            (
+                -sign * self.integer(SCROLL_LINE_DELTA_AXIS_1),
+                -sign * self.integer(SCROLL_LINE_DELTA_AXIS_2),
+            )
+        } else if self.cg_type == CG_SCROLL_WHEEL {
             (
                 sign * self.integer(SCROLL_POINT_DELTA_AXIS_1),
                 sign * self.integer(SCROLL_POINT_DELTA_AXIS_2),
@@ -158,10 +226,19 @@ impl TrackpadEvent {
         [(0u8, v), (1u8, h)]
             .into_iter()
             .filter(|(_, d)| *d != 0)
-            .map(|(axis, d)| PointerEvent::Axis {
-                time: 0,
-                axis,
-                value: d as f64,
+            .map(move |(axis, d)| {
+                if wheel {
+                    PointerEvent::AxisDiscrete120 {
+                        axis,
+                        value: V120_STEPS_PER_LINE * d as i32,
+                    }
+                } else {
+                    PointerEvent::Axis {
+                        time: 0,
+                        axis,
+                        value: d as f64,
+                    }
+                }
             })
     }
 }
@@ -284,6 +361,47 @@ mod tests {
         );
         // the direction flag survives the reduction applied before replay
         assert!(is_forwarded_field(CG_SCROLL_WHEEL, 137));
+    }
+
+    fn wheel_notch(natural: bool) -> TrackpadEvent {
+        let mut wheel = TrackpadEvent::new(CG_SCROLL_WHEEL);
+        wheel.push(11, TrackpadValue::Integer(-1)).unwrap();
+        wheel.push(88, TrackpadValue::Integer(0)).unwrap();
+        wheel.push(93, TrackpadValue::Double(-0.3)).unwrap();
+        wheel.push(96, TrackpadValue::Integer(-3)).unwrap();
+        if natural {
+            wheel.push(137, TrackpadValue::Integer(1)).unwrap();
+        }
+        wheel
+    }
+
+    #[test]
+    fn wheel_falls_back_to_lines_without_the_senders_direction() {
+        for (natural, value) in [(true, -40), (false, 40)] {
+            let axes: Vec<_> = wheel_notch(natural).scroll_fallback().collect();
+            assert_eq!(axes, [PointerEvent::AxisDiscrete120 { axis: 0, value }]);
+        }
+    }
+
+    #[test]
+    fn wheel_takes_the_receivers_scroll_direction() {
+        let natural = wheel_notch(true);
+        assert!(natural.is_wheel());
+        assert_eq!(natural.with_natural_scrolling(true), natural);
+
+        let flipped = natural.with_natural_scrolling(false);
+        let fields: Vec<_> = flipped.fields().collect();
+        assert_eq!(
+            fields,
+            [
+                (11, TrackpadValue::Integer(1)),
+                (88, TrackpadValue::Integer(0)),
+                (93, TrackpadValue::Double(0.3)),
+                (96, TrackpadValue::Integer(3)),
+                (137, TrackpadValue::Integer(0)),
+            ]
+        );
+        assert_eq!(flipped.with_natural_scrolling(true), natural);
     }
 
     #[test]
