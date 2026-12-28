@@ -10,7 +10,7 @@ use std::{
     net::SocketAddr,
     rc::Rc,
     sync::{Arc, RwLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use thiserror::Error;
 use tokio::{
@@ -46,11 +46,74 @@ const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 // timeout when the cable is unplugged. Fallback paths race after this delay.
 const PREFERRED_ADDRESS_GRACE: Duration = Duration::from_millis(250);
 
+/// A wired link answers a ping well within this. A connection that takes
+/// longer went over Wi-Fi or a detour, where gestures and scrolling stutter,
+/// so the peer's other addresses are worth trying.
+const SLOW_ROUND_TRIP: Duration = Duration::from_millis(3);
+/// How often a slow connection looks for a faster address.
+const PROBE_INTERVAL: Duration = Duration::from_secs(30);
+/// How long a probe waits for each ping to be answered.
+const PROBE_PING_TIMEOUT: Duration = Duration::from_millis(250);
+/// A faster connection found longer ago than this is not trusted to still work.
+const FASTER_PATH_MAX_AGE: Duration = Duration::from_secs(30);
+
+/// Ping bookkeeping of every outgoing connection.
+#[derive(Default)]
+struct Pings {
+    /// connections that answered since they were last checked
+    answered: HashSet<SocketAddr>,
+    /// when the latest ping left
+    sent: HashMap<SocketAddr, Instant>,
+    /// fastest answer of the round of pings in progress
+    best: HashMap<SocketAddr, Duration>,
+    /// fastest answer of the last complete round
+    round_trip: HashMap<SocketAddr, Duration>,
+}
+
+impl Pings {
+    fn sent(&mut self, addr: SocketAddr) {
+        self.sent.insert(addr, Instant::now());
+    }
+
+    fn answered(&mut self, addr: SocketAddr) {
+        self.answered.insert(addr);
+        if let Some(sent) = self.sent.remove(&addr) {
+            let round_trip = sent.elapsed();
+            let best = self.best.entry(addr).or_insert(round_trip);
+            *best = round_trip.min(*best);
+        }
+    }
+
+    /// Close a round of pings; false if none of them was answered.
+    fn finish_round(&mut self, addr: SocketAddr) -> bool {
+        match self.best.remove(&addr) {
+            Some(best) => self.round_trip.insert(addr, best),
+            None => self.round_trip.remove(&addr),
+        };
+        self.answered.remove(&addr)
+    }
+
+    fn forget(&mut self, addr: SocketAddr) {
+        self.answered.remove(&addr);
+        self.sent.remove(&addr);
+        self.best.remove(&addr);
+        self.round_trip.remove(&addr);
+    }
+}
+
+/// A connection to another address of a client that answers faster than the
+/// one in use.
+struct FasterPath {
+    addr: SocketAddr,
+    conn: Arc<dyn Conn + Send + Sync>,
+    found: Instant,
+}
+
 async fn connect(
     addr: SocketAddr,
     cert: Certificate,
 ) -> Result<(Arc<dyn Conn + Sync + Send>, SocketAddr), (SocketAddr, LanMouseConnectionError)> {
-    log::info!("connecting to {addr} ...");
+    log::debug!("connecting to {addr} ...");
     let conn = Arc::new(
         UdpSocket::bind("0.0.0.0:0")
             .await
@@ -72,6 +135,75 @@ async fn connect(
             Err(e) => Err((addr, e.into())),
         }
     }
+}
+
+/// Fastest of four pings on a connection nothing else reads from.
+async fn round_trip(conn: &Arc<dyn Conn + Send + Sync>) -> Option<Duration> {
+    let (ping, len): ([u8; MAX_EVENT_SIZE], usize) = ProtoEvent::Ping.into();
+    let mut received = [0u8; 1024];
+    let mut best: Option<Duration> = None;
+    for _ in 0..4 {
+        let sent = Instant::now();
+        conn.send(&ping[..len]).await.ok()?;
+        let pong = async {
+            loop {
+                let size = conn.recv(&mut received).await.ok()?;
+                if size == 0 || size > MAX_EVENT_SIZE {
+                    continue;
+                }
+                let mut buf = [0u8; MAX_EVENT_SIZE];
+                buf[..size].copy_from_slice(&received[..size]);
+                if let Ok(ProtoEvent::Pong(_)) = buf.try_into() {
+                    return Some(sent.elapsed());
+                }
+            }
+        };
+        match tokio::time::timeout(PROBE_PING_TIMEOUT, pong).await {
+            Ok(Some(elapsed)) => best = Some(best.map_or(elapsed, |best| best.min(elapsed))),
+            Ok(None) => break,
+            Err(_) => {}
+        }
+    }
+    best
+}
+
+/// Whether moving from a connection answering in `current` to one answering
+/// in `candidate` is worth it: the difference must be beyond ping jitter.
+fn clearly_faster(candidate: Duration, current: Duration) -> bool {
+    candidate * 2 <= current
+}
+
+/// Connect to `addrs` and keep the first connection that answers pings
+/// clearly faster than `current`.
+async fn find_faster_path(
+    addrs: Vec<SocketAddr>,
+    cert: Certificate,
+    current: Duration,
+) -> Option<FasterPath> {
+    let mut attempts = JoinSet::new();
+    for addr in addrs {
+        attempts.spawn_local(connect(addr, cert.clone()));
+    }
+    while let Some(attempt) = attempts.join_next().await {
+        match attempt.expect("join error") {
+            Ok((conn, addr)) => {
+                let candidate = round_trip(&conn).await;
+                log::debug!(
+                    "{addr} answers in {candidate:?}, the connection in use in {current:?}"
+                );
+                if candidate.is_some_and(|candidate| clearly_faster(candidate, current)) {
+                    return Some(FasterPath {
+                        addr,
+                        conn,
+                        found: Instant::now(),
+                    });
+                }
+                let _ = conn.close().await;
+            }
+            Err((addr, e)) => log::debug!("no faster path via {addr}: `{e}`"),
+        }
+    }
+    None
 }
 
 async fn connect_any(
@@ -115,7 +247,11 @@ pub(crate) struct LanMouseConnection {
     connecting: Rc<Mutex<HashSet<ClientHandle>>>,
     recv_rx: Receiver<(ClientHandle, ProtoEvent)>,
     recv_tx: Sender<(ClientHandle, ProtoEvent)>,
-    ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    pings: Rc<RefCell<Pings>>,
+    /// faster connections found in the background, not yet in use
+    faster: Rc<RefCell<HashMap<ClientHandle, FasterPath>>>,
+    /// when each client's other addresses were last probed
+    probed: RefCell<HashMap<ClientHandle, Instant>>,
 }
 
 impl LanMouseConnection {
@@ -133,7 +269,9 @@ impl LanMouseConnection {
             connecting: Default::default(),
             recv_rx,
             recv_tx,
-            ping_response: Default::default(),
+            pings: Default::default(),
+            faster: Default::default(),
+            probed: Default::default(),
         }
     }
 
@@ -143,6 +281,97 @@ impl LanMouseConnection {
 
     pub(crate) fn supports_enter_with_position(&self, handle: ClientHandle) -> bool {
         self.client_manager.supports_enter_with_position(handle)
+    }
+
+    /// Keep every client on its fastest address: move to the faster
+    /// connections found since the last call, and look for one where the
+    /// connection in use answers too slowly for a wired link. The first
+    /// address to connect is kept otherwise, which leaves a client on Wi-Fi
+    /// for good when its wired address resolves late.
+    ///
+    /// The peer tracks held keys and the entered state per connection, so
+    /// call this only while no input is being forwarded. Returns the clients
+    /// on a slow connection, whose addresses are worth resolving again.
+    pub(crate) async fn improve_paths(&self) -> Vec<ClientHandle> {
+        let found: Vec<_> = self.faster.borrow_mut().drain().collect();
+        for (handle, path) in found {
+            self.move_to(handle, path).await;
+        }
+        let mut slow = vec![];
+        for handle in self.client_manager.active_clients() {
+            let Some(active) = self.client_manager.active_addr(handle) else {
+                continue;
+            };
+            let round_trip = self.pings.borrow().round_trip.get(&active).copied();
+            let Some(round_trip) = round_trip.filter(|r| *r >= SLOW_ROUND_TRIP) else {
+                continue;
+            };
+            let due = self
+                .probed
+                .borrow()
+                .get(&handle)
+                .is_none_or(|at| at.elapsed() >= PROBE_INTERVAL);
+            if !due {
+                continue;
+            }
+            slow.push(handle);
+            let addrs: Vec<SocketAddr> = self
+                .client_manager
+                .get_ips(handle)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|ip| *ip != active.ip())
+                .map(|ip| SocketAddr::new(ip, active.port()))
+                .collect();
+            // nothing to try until its other addresses resolve
+            if addrs.is_empty() {
+                continue;
+            }
+            self.probed.borrow_mut().insert(handle, Instant::now());
+            log::debug!("client ({handle}) @ {active} answers in {round_trip:?}, trying {addrs:?}");
+            let (cert, faster) = (self.cert.clone(), self.faster.clone());
+            spawn_local(async move {
+                let Some(path) = find_faster_path(addrs, cert, round_trip).await else {
+                    return;
+                };
+                let replaced = faster.borrow_mut().insert(handle, path);
+                if let Some(replaced) = replaced {
+                    let _ = replaced.conn.close().await;
+                }
+            });
+        }
+        slow
+    }
+
+    async fn move_to(&self, handle: ClientHandle, path: FasterPath) {
+        let FasterPath { addr, conn, found } = path;
+        let previous = self
+            .client_manager
+            .active_addr(handle)
+            .filter(|previous| *previous != addr);
+        let Some(previous) = previous.filter(|_| found.elapsed() <= FASTER_PATH_MAX_AGE) else {
+            let _ = conn.close().await;
+            return;
+        };
+        log::info!("client ({handle}) moving from {previous} to the faster {addr}");
+        self.conns.lock().await.insert(addr, conn.clone());
+        self.client_manager.set_active_addr(handle, Some(addr));
+        start_session(
+            self.client_manager.clone(),
+            handle,
+            addr,
+            conn,
+            self.conns.clone(),
+            self.recv_tx.clone(),
+            self.pings.clone(),
+            self.authorized_keys.clone(),
+        )
+        .await;
+        let replaced = self.conns.lock().await.remove(&previous);
+        if let Some(replaced) = replaced {
+            let _ = replaced.close().await;
+        }
+        self.pings.borrow_mut().forget(previous);
     }
 
     pub(crate) async fn send(
@@ -209,7 +438,7 @@ impl LanMouseConnection {
                 self.conns.clone(),
                 self.connecting.clone(),
                 self.recv_tx.clone(),
-                self.ping_response.clone(),
+                self.pings.clone(),
                 self.authorized_keys.clone(),
             ));
         }
@@ -226,7 +455,7 @@ async fn connect_to_handle(
     conns: Rc<Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>>,
     connecting: Rc<Mutex<HashSet<ClientHandle>>>,
     tx: Sender<(ClientHandle, ProtoEvent)>,
-    ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    pings: Rc<RefCell<Pings>>,
     authorized_keys: Arc<RwLock<HashMap<String, String>>>,
 ) -> Result<(), LanMouseConnectionError> {
     log::info!("client {handle} connecting ...");
@@ -251,49 +480,70 @@ async fn connect_to_handle(
         client_manager.set_active_addr(handle, Some(addr));
         conns.lock().await.insert(addr, conn.clone());
         connecting.lock().await.remove(&handle);
-
-        // Best-effort version handshake. Send our commit hash once
-        // immediately after the DTLS handshake; the listen side
-        // mirrors a Hello back so the receive loop can populate
-        // `peer_commit`. Old peers will silently skip this event
-        // per the forward-compat handler in [`receive_loop`].
-        let (buf, len) = ProtoEvent::Hello {
-            commit: local_commit(),
-        }
-        .into();
-        if let Err(e) = conn.send(&buf[..len]).await {
-            log::debug!("hello send to {addr} failed: {e}");
-        }
-        let (buf, len) = local_capabilities().into();
-        if let Err(e) = conn.send(&buf[..len]).await {
-            log::debug!("capabilities send to {addr} failed: {e}");
-        }
-
-        // poll connection for active
-        spawn_local(ping_pong(addr, conn.clone(), ping_response.clone()));
-
-        // receiver
-        spawn_local(receive_loop(
+        start_session(
             client_manager,
             handle,
             addr,
             conn,
             conns,
             tx,
-            ping_response.clone(),
+            pings,
             authorized_keys,
-        ));
+        )
+        .await;
         return Ok(());
     }
     connecting.lock().await.remove(&handle);
     Err(LanMouseConnectionError::NotConnected)
 }
 
-async fn ping_pong(
+/// Introduce this build on a fresh connection and start its ping and receive
+/// tasks.
+#[allow(clippy::too_many_arguments)]
+async fn start_session(
+    client_manager: ClientManager,
+    handle: ClientHandle,
     addr: SocketAddr,
     conn: Arc<dyn Conn + Send + Sync>,
-    ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    conns: Rc<Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>>,
+    tx: Sender<(ClientHandle, ProtoEvent)>,
+    pings: Rc<RefCell<Pings>>,
+    authorized_keys: Arc<RwLock<HashMap<String, String>>>,
 ) {
+    // Best-effort version handshake. Send our commit hash once
+    // immediately after the DTLS handshake; the listen side
+    // mirrors a Hello back so the receive loop can populate
+    // `peer_commit`. Old peers will silently skip this event
+    // per the forward-compat handler in [`receive_loop`].
+    let (buf, len) = ProtoEvent::Hello {
+        commit: local_commit(),
+    }
+    .into();
+    if let Err(e) = conn.send(&buf[..len]).await {
+        log::debug!("hello send to {addr} failed: {e}");
+    }
+    let (buf, len) = local_capabilities().into();
+    if let Err(e) = conn.send(&buf[..len]).await {
+        log::debug!("capabilities send to {addr} failed: {e}");
+    }
+
+    // poll connection for active
+    spawn_local(ping_pong(addr, conn.clone(), pings.clone()));
+
+    // receiver
+    spawn_local(receive_loop(
+        client_manager,
+        handle,
+        addr,
+        conn,
+        conns,
+        tx,
+        pings,
+        authorized_keys,
+    ));
+}
+
+async fn ping_pong(addr: SocketAddr, conn: Arc<dyn Conn + Send + Sync>, pings: Rc<RefCell<Pings>>) {
     loop {
         // Retry negotiation even when a previous capability reply was lost.
         {
@@ -301,6 +551,7 @@ async fn ping_pong(
             if let Err(e) = conn.send(&buf[..len]).await {
                 log::warn!("{addr}: capability send error `{e}`, closing connection");
                 let _ = conn.close().await;
+                pings.borrow_mut().forget(addr);
                 return;
             }
         }
@@ -308,6 +559,7 @@ async fn ping_pong(
 
         // send 4 pings, at least one must be answered
         for _ in 0..4 {
+            pings.borrow_mut().sent(addr);
             if let Err(e) = conn.send(&buf[..len]).await {
                 log::warn!("{addr}: send error `{e}`, closing connection");
                 let _ = conn.close().await;
@@ -318,11 +570,16 @@ async fn ping_pong(
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
 
-        if !ping_response.borrow_mut().remove(&addr) {
+        if !pings.borrow_mut().finish_round(addr) {
             log::warn!("{addr} did not respond, closing connection");
             let _ = conn.close().await;
+            pings.borrow_mut().forget(addr);
             return;
         }
+        log::debug!(
+            "{addr}: ping round trip {:?}",
+            pings.borrow().round_trip.get(&addr)
+        );
     }
 }
 
@@ -334,7 +591,7 @@ async fn receive_loop(
     conn: Arc<dyn Conn + Send + Sync>,
     conns: Rc<Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>>,
     tx: Sender<(ClientHandle, ProtoEvent)>,
-    ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    pings: Rc<RefCell<Pings>>,
     authorized_keys: Arc<RwLock<HashMap<String, String>>>,
 ) {
     #[cfg(target_os = "macos")]
@@ -381,9 +638,16 @@ async fn receive_loop(
                 log::trace!("{addr} <==<==<== {event}");
                 match event {
                     ProtoEvent::Pong(b) => {
-                        client_manager.set_active_addr(handle, Some(addr));
+                        // a connection being replaced by a faster one must
+                        // not take the client back
+                        if client_manager
+                            .active_addr(handle)
+                            .is_none_or(|active| active == addr)
+                        {
+                            client_manager.set_active_addr(handle, Some(addr));
+                        }
                         client_manager.set_alive(handle, b);
-                        ping_response.borrow_mut().insert(addr);
+                        pings.borrow_mut().answered(addr);
                         // the capture task wants to know when the peer it is
                         // sending to stops being a live target (see there)
                         tx.send((handle, event)).expect("channel closed");
@@ -425,9 +689,15 @@ async fn disconnect(
 ) {
     log::warn!("client ({handle}) @ {addr} connection closed");
     conns.lock().await.remove(&addr);
-    client_manager.set_active_addr(handle, None);
-    client_manager.set_peer_commit(handle, None);
-    client_manager.set_peer_protocol_capabilities(handle, false, false, false);
+    // unless a faster connection to the same client has taken over
+    if client_manager
+        .active_addr(handle)
+        .is_none_or(|active| active == addr)
+    {
+        client_manager.set_active_addr(handle, None);
+        client_manager.set_peer_commit(handle, None);
+        client_manager.set_peer_protocol_capabilities(handle, false, false, false);
+    }
     let active: Vec<SocketAddr> = conns.lock().await.keys().copied().collect();
     log::info!("active connections: {active:?}");
 }
@@ -569,5 +839,219 @@ mod address_preference_tests {
         tokio::task::LocalSet::new()
             .run_until(check_preference(false))
             .await;
+    }
+}
+
+#[cfg(test)]
+mod faster_path_tests {
+    use super::*;
+    use std::cell::Cell;
+    use webrtc_util::conn::Listener;
+
+    /// A peer that answers pings, as the listening side of a daemon does, and
+    /// counts the input events it is sent.
+    async fn peer(cert: Certificate) -> (SocketAddr, Rc<Cell<u32>>) {
+        let listener = webrtc_dtls::listener::listen(
+            "127.0.0.1:0",
+            Config {
+                certificates: vec![cert],
+                extended_master_secret: ExtendedMasterSecretType::Require,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let addr = listener.addr().await.unwrap();
+        let inputs = Rc::new(Cell::new(0));
+        let counter = inputs.clone();
+        spawn_local(async move {
+            while let Ok((conn, _)) = listener.accept().await {
+                let inputs = counter.clone();
+                spawn_local(async move {
+                    let (pong, len): ([u8; MAX_EVENT_SIZE], usize) = ProtoEvent::Pong(true).into();
+                    let mut received = [0u8; 1024];
+                    while let Ok(size) = conn.recv(&mut received).await {
+                        let mut buf = [0u8; MAX_EVENT_SIZE];
+                        buf[..size].copy_from_slice(&received[..size]);
+                        match buf.try_into() {
+                            Ok(ProtoEvent::Ping) => {
+                                let _ = conn.send(&pong[..len]).await;
+                            }
+                            Ok(ProtoEvent::Input(_)) => inputs.set(inputs.get() + 1),
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+        (addr, inputs)
+    }
+
+    /// An address that reaches `target` with every datagram `delay` late in
+    /// each direction, as a path over Wi-Fi does.
+    async fn slow_path(target: SocketAddr, delay: Duration) -> SocketAddr {
+        let front = Rc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let back = Rc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        back.connect(target).await.unwrap();
+        let addr = front.local_addr().unwrap();
+        let client = Rc::new(Cell::new(None));
+        {
+            let (front, back, client) = (front.clone(), back.clone(), client.clone());
+            spawn_local(async move {
+                let mut packet = [0u8; 2048];
+                while let Ok((size, from)) = front.recv_from(&mut packet).await {
+                    client.set(Some(from));
+                    let (back, packet) = (back.clone(), packet[..size].to_vec());
+                    spawn_local(async move {
+                        tokio::time::sleep(delay).await;
+                        let _ = back.send(&packet).await;
+                    });
+                }
+            });
+        }
+        spawn_local(async move {
+            let mut packet = [0u8; 2048];
+            while let Ok(size) = back.recv(&mut packet).await {
+                let Some(client) = client.get() else { continue };
+                let (front, packet) = (front.clone(), packet[..size].to_vec());
+                spawn_local(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = front.send_to(&packet, client).await;
+                });
+            }
+        });
+        addr
+    }
+
+    async fn check_move() {
+        let cert = Certificate::generate_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let (wired, wired_inputs) = peer(cert.clone()).await;
+        let (behind_wifi, wifi_inputs) = peer(cert.clone()).await;
+        let wifi = slow_path(behind_wifi, Duration::from_millis(5)).await;
+
+        let clients = ClientManager::default();
+        let handle = clients.add_client();
+        clients.set_fix_ips(handle, vec![wifi.ip()]);
+        clients.set_port(handle, wifi.port());
+        let conn = LanMouseConnection::new(cert.clone(), clients.clone(), Default::default());
+        let input = ProtoEvent::Input(input_event::Event::Pointer(
+            input_event::PointerEvent::Motion {
+                time: 0,
+                dx: 1.0,
+                dy: 0.0,
+            },
+        ));
+
+        // the first event only starts the connection, to the one known address
+        assert!(conn.send(input, handle).await.is_err());
+        let measure = async {
+            loop {
+                let round_trip = conn.pings.borrow().round_trip.get(&wifi).copied();
+                match round_trip {
+                    Some(round_trip) => break round_trip,
+                    None => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+            }
+        };
+        let round_trip = tokio::time::timeout(Duration::from_secs(5), measure)
+            .await
+            .expect("a round of pings measures the connection");
+        assert_eq!(clients.active_addr(handle), Some(wifi));
+        assert!(round_trip >= SLOW_ROUND_TRIP, "{round_trip:?}");
+
+        let faster = find_faster_path(vec![wired], cert, round_trip)
+            .await
+            .expect("the wired address answers clearly faster");
+        conn.move_to(handle, faster).await;
+        assert_eq!(clients.active_addr(handle), Some(wired));
+        conn.send(input, handle).await.unwrap();
+
+        // the replaced connection winds down without taking the client along
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!((wired_inputs.get(), wifi_inputs.get()), (1, 0));
+        assert_eq!(clients.active_addr(handle), Some(wired));
+        assert!(!conn.conns.lock().await.contains_key(&wifi));
+    }
+
+    #[tokio::test]
+    async fn a_client_connected_over_a_slow_path_moves_to_a_faster_address() {
+        tokio::task::LocalSet::new().run_until(check_move()).await;
+    }
+
+    async fn check_probe() {
+        let cert = Certificate::generate_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let (live, _) = peer(cert.clone()).await;
+        // A bound socket that never responds models a disconnected cable.
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addrs = vec![silent.local_addr().unwrap(), live];
+
+        let found = tokio::time::timeout(
+            Duration::from_secs(3),
+            find_faster_path(addrs.clone(), cert.clone(), Duration::from_secs(1)),
+        )
+        .await
+        .expect("an address that answers must not wait for one that does not")
+        .expect("loopback answers faster than one second");
+        assert_eq!(found.addr, live);
+        found.conn.close().await.unwrap();
+
+        // nothing answers faster than a connection that takes no time
+        let kept = tokio::time::timeout(
+            Duration::from_secs(1),
+            find_faster_path(vec![live], cert, Duration::ZERO),
+        )
+        .await
+        .unwrap();
+        assert!(kept.is_none());
+    }
+
+    #[tokio::test]
+    async fn probe_keeps_only_a_connection_that_answers_clearly_faster() {
+        tokio::task::LocalSet::new().run_until(check_probe()).await;
+    }
+
+    #[test]
+    fn a_path_must_beat_ping_jitter_to_replace_the_one_in_use() {
+        let ms = Duration::from_millis;
+        assert!(clearly_faster(Duration::from_micros(400), ms(7)));
+        assert!(!clearly_faster(ms(5), ms(7)));
+        assert!(!clearly_faster(ms(7), ms(7)));
+    }
+
+    #[test]
+    fn a_round_of_pings_reports_its_fastest_answer() {
+        let addr: SocketAddr = "192.168.68.75:4242".parse().unwrap();
+        let mut pings = Pings::default();
+        pings.sent(addr);
+        assert!(!pings.finish_round(addr), "no answer yet");
+        assert!(!pings.round_trip.contains_key(&addr));
+
+        pings.sent(addr);
+        pings.answered(addr);
+        assert!(pings.finish_round(addr));
+        assert!(pings.round_trip[&addr] < Duration::from_secs(1));
+
+        // an unanswered round leaves no stale measurement behind
+        assert!(!pings.finish_round(addr));
+        assert!(!pings.round_trip.contains_key(&addr));
+    }
+
+    #[tokio::test]
+    async fn closing_a_replaced_connection_keeps_the_client_connected() {
+        let clients = ClientManager::default();
+        let handle = clients.add_client();
+        let wifi: SocketAddr = "192.168.68.75:4242".parse().unwrap();
+        let wired: SocketAddr = "169.254.127.94:4242".parse().unwrap();
+        let conns = Mutex::new(HashMap::new());
+        clients.set_active_addr(handle, Some(wired));
+        clients.set_peer_protocol_capabilities(handle, true, true, true);
+
+        disconnect(&clients, handle, wifi, &conns).await;
+        assert_eq!(clients.active_addr(handle), Some(wired));
+        assert!(clients.supports_macos_trackpad(handle));
+
+        disconnect(&clients, handle, wired, &conns).await;
+        assert_eq!(clients.active_addr(handle), None);
+        assert!(!clients.supports_macos_trackpad(handle));
     }
 }

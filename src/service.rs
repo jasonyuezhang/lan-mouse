@@ -477,8 +477,9 @@ impl Service {
                 self.hooks.run(handle, HookState::Left, cmd);
             }
             // DHCP may have moved the peer since activation, the only other
-            // time its hostname is resolved
-            ICaptureEvent::PeerUnreachable(handle) => {
+            // time its hostname is resolved, or its wired address was not
+            // announced yet
+            ICaptureEvent::PeerUnreachable(handle) | ICaptureEvent::SlowPath(handle) => {
                 let now = Instant::now();
                 let due = self
                     .last_reresolve

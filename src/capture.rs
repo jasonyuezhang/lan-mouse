@@ -44,6 +44,8 @@ pub(crate) enum ICaptureEvent {
     SharingShortcutPressed(lan_mouse_ipc::SharingShortcut),
     /// Sending to this client failed: its addresses may have changed.
     PeerUnreachable(CaptureHandle),
+    /// The connection to this client is slow: it may have a faster address.
+    SlowPath(CaptureHandle),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,6 +239,9 @@ const ACK_TIMEOUT: Duration = Duration::from_millis(1500);
 /// How often an engaged capture checks whether this machine slept.
 const RESUME_CHECK: Duration = Duration::from_secs(1);
 
+/// How often an idle capture checks for a faster connection to its clients.
+const PATH_CHECK: Duration = Duration::from_secs(5);
+
 /// Handles whose [`ICaptureEvent::CaptureBegin`] a crossing at `handle`
 /// announces.
 ///
@@ -429,6 +434,8 @@ impl CaptureTask {
         let mut resume = crate::suspend::ResumeDetector::new();
         let mut resume_check = tokio::time::interval(RESUME_CHECK);
         resume_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut path_check = tokio::time::interval(PATH_CHECK);
+        path_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 event = capture.next() => match event {
@@ -441,6 +448,17 @@ impl CaptureTask {
                     if resume.resumed() && self.active_client.is_some() {
                         log::warn!("releasing capture: system resumed from sleep");
                         self.release_capture(capture).await?;
+                    }
+                },
+                // Changing connections resets what the peer knows about this
+                // one, so only between sessions.
+                _ = path_check.tick() => {
+                    if self.active_client.is_none() {
+                        for handle in self.conn.improve_paths().await {
+                            self.event_tx
+                                .send(ICaptureEvent::SlowPath(handle))
+                                .expect("channel closed");
+                        }
                     }
                 },
                 (handle, event) = self.conn.recv() => {
