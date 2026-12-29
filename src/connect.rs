@@ -668,7 +668,9 @@ async fn receive_loop(
                         pings.borrow_mut().answered(addr);
                         // the capture task wants to know when the peer it is
                         // sending to stops being a live target (see there)
-                        tx.send((handle, event)).expect("channel closed");
+                        if tx.send((handle, event)).is_err() {
+                            return shutting_down(addr);
+                        }
                     }
                     ProtoEvent::Hello { commit } => {
                         client_manager.set_peer_commit(handle, Some(commit));
@@ -685,7 +687,11 @@ async fn receive_loop(
                             macos_trackpad,
                         );
                     }
-                    event => tx.send((handle, event)).expect("channel closed"),
+                    event => {
+                        if tx.send((handle, event)).is_err() {
+                            return shutting_down(addr);
+                        }
+                    }
                 }
             }
             // Skip undecodable datagrams without dropping the
@@ -697,6 +703,12 @@ async fn receive_loop(
     }
     log::warn!("recv error");
     disconnect(&client_manager, handle, addr, &conns).await;
+}
+
+/// The service stops listening before its connections are gone, so a peer can
+/// still get an event through in between.
+fn shutting_down(addr: SocketAddr) {
+    log::debug!("{addr}: event ignored, shutting down");
 }
 
 async fn disconnect(
@@ -994,6 +1006,40 @@ mod faster_path_tests {
     #[tokio::test]
     async fn a_client_connected_over_a_slow_path_moves_to_a_faster_address() {
         tokio::task::LocalSet::new().run_until(check_move()).await;
+    }
+
+    async fn check_shutdown() {
+        let cert = Certificate::generate_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let (live, _) = peer(cert.clone()).await;
+        let (conn, addr) = connect(live, cert).await.expect("peer is listening");
+        let clients = ClientManager::default();
+        let handle = clients.add_client();
+        let (tx, rx) = channel();
+        drop(rx);
+
+        // the peer keeps answering while the daemon shuts down
+        let (ping, len): ([u8; MAX_EVENT_SIZE], usize) = ProtoEvent::Ping.into();
+        conn.send(&ping[..len]).await.unwrap();
+        let receive = receive_loop(
+            clients,
+            handle,
+            addr,
+            conn,
+            Default::default(),
+            tx,
+            Default::default(),
+            Default::default(),
+        );
+        tokio::time::timeout(Duration::from_secs(3), receive)
+            .await
+            .expect("the loop must end once nobody receives its events");
+    }
+
+    #[tokio::test]
+    async fn an_event_arriving_during_shutdown_ends_the_receive_loop() {
+        tokio::task::LocalSet::new()
+            .run_until(check_shutdown())
+            .await;
     }
 
     async fn check_probe() {

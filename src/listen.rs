@@ -295,9 +295,13 @@ async fn read_loop(
         let mut b = [0u8; MAX_EVENT_SIZE];
         b[..size].copy_from_slice(&received[..size]);
         match b.try_into() {
-            Ok(event) => dtls_tx
-                .send(ListenEvent::Msg { event, addr })
-                .expect("channel closed"),
+            Ok(event) => {
+                // closed on shutdown, while a peer may still be sending
+                if dtls_tx.send(ListenEvent::Msg { event, addr }).is_err() {
+                    log::debug!("{addr}: event ignored, shutting down");
+                    break;
+                }
+            }
             Err(e) => {
                 // Skip the malformed/unknown datagram and keep
                 // listening. Each DTLS recv returns one full
@@ -320,4 +324,49 @@ async fn read_loop(
         .expect("connection not found");
     conns.remove(index);
     Ok(())
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use tokio::net::UdpSocket;
+
+    async fn check_shutdown() {
+        let cert = Certificate::generate_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let config = Config {
+            certificates: vec![cert],
+            insecure_skip_verify: true,
+            extended_master_secret: ExtendedMasterSecretType::Require,
+            ..Default::default()
+        };
+        let listener = listen("127.0.0.1:0", config.clone()).await.unwrap();
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        socket
+            .connect(listener.addr().await.unwrap())
+            .await
+            .unwrap();
+        let (accepted, peer) =
+            tokio::join!(listener.accept(), DTLSConn::new(socket, config, true, None));
+        let ((conn, addr), peer) = (accepted.unwrap(), peer.unwrap());
+        let conns = Rc::new(AsyncMutex::new(vec![(addr, conn.clone())]));
+        let (mut listen_tx, _listen_rx) = channel();
+        listen_tx.close();
+
+        // the peer keeps sending while the daemon shuts down
+        let (ping, len): ([u8; MAX_EVENT_SIZE], usize) = ProtoEvent::Ping.into();
+        peer.send(&ping[..len]).await.unwrap();
+        let read = read_loop(conns.clone(), addr, conn, listen_tx, Default::default());
+        tokio::time::timeout(Duration::from_secs(3), read)
+            .await
+            .expect("the loop must end once nobody receives its events")
+            .unwrap();
+        assert!(conns.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_event_arriving_during_shutdown_ends_the_read_loop() {
+        tokio::task::LocalSet::new()
+            .run_until(check_shutdown())
+            .await;
+    }
 }
