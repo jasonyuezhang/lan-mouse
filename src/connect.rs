@@ -5,7 +5,7 @@ use lan_mouse_proto::{MAX_EVENT_SIZE, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     net::SocketAddr,
     rc::Rc,
@@ -50,6 +50,10 @@ const PREFERRED_ADDRESS_GRACE: Duration = Duration::from_millis(250);
 /// longer went over Wi-Fi or a detour, where gestures and scrolling stutter,
 /// so the peer's other addresses are worth trying.
 const SLOW_ROUND_TRIP: Duration = Duration::from_millis(3);
+/// Rounds of pings, about two seconds each, a connection is judged by: the
+/// typical one counts, since a single late round is a busy peer and not a slow
+/// path.
+const ROUND_TRIP_ROUNDS: usize = 5;
 /// How often a slow connection looks for a faster address.
 const PROBE_INTERVAL: Duration = Duration::from_secs(30);
 /// How long a probe waits for each ping to be answered.
@@ -66,8 +70,8 @@ struct Pings {
     sent: HashMap<SocketAddr, Instant>,
     /// fastest answer of the round of pings in progress
     best: HashMap<SocketAddr, Duration>,
-    /// fastest answer of the last complete round
-    round_trip: HashMap<SocketAddr, Duration>,
+    /// fastest answer of each of the last [`ROUND_TRIP_ROUNDS`] rounds
+    rounds: HashMap<SocketAddr, VecDeque<Duration>>,
 }
 
 impl Pings {
@@ -87,9 +91,17 @@ impl Pings {
     /// Close a round of pings; false if none of them was answered.
     fn finish_round(&mut self, addr: SocketAddr) -> bool {
         match self.best.remove(&addr) {
-            Some(best) => self.round_trip.insert(addr, best),
-            None => self.round_trip.remove(&addr),
-        };
+            Some(best) => {
+                let rounds = self.rounds.entry(addr).or_default();
+                rounds.push_back(best);
+                if rounds.len() > ROUND_TRIP_ROUNDS {
+                    rounds.pop_front();
+                }
+            }
+            None => {
+                self.rounds.remove(&addr);
+            }
+        }
         self.answered.remove(&addr)
     }
 
@@ -97,7 +109,19 @@ impl Pings {
         self.answered.remove(&addr);
         self.sent.remove(&addr);
         self.best.remove(&addr);
-        self.round_trip.remove(&addr);
+        self.rounds.remove(&addr);
+    }
+
+    /// Median of the last rounds, the faster one of two in the middle.
+    fn round_trip(&self, addr: SocketAddr) -> Option<Duration> {
+        let mut rounds: Vec<_> = self.rounds.get(&addr)?.iter().copied().collect();
+        rounds.sort_unstable();
+        rounds.get(rounds.len().checked_sub(1)? / 2).copied()
+    }
+
+    /// The round trip of a connection that is too slow for a wired link.
+    fn slow(&self, addr: SocketAddr) -> Option<Duration> {
+        self.round_trip(addr).filter(|r| *r >= SLOW_ROUND_TRIP)
     }
 }
 
@@ -320,8 +344,7 @@ impl LanMouseConnection {
             let Some(active) = self.client_manager.active_addr(handle) else {
                 continue;
             };
-            let round_trip = self.pings.borrow().round_trip.get(&active).copied();
-            let Some(round_trip) = round_trip.filter(|r| *r >= SLOW_ROUND_TRIP) else {
+            let Some(round_trip) = self.pings.borrow().slow(active) else {
                 continue;
             };
             let addrs: Vec<SocketAddr> = self
@@ -367,7 +390,11 @@ impl LanMouseConnection {
             .client_manager
             .active_addr(handle)
             .filter(|previous| *previous != addr);
-        let Some(previous) = previous.filter(|_| found.elapsed() <= FASTER_PATH_MAX_AGE) else {
+        // the connection in use may have recovered since the probe started
+        let previous = previous.filter(|previous| {
+            found.elapsed() <= FASTER_PATH_MAX_AGE && self.pings.borrow().slow(*previous).is_some()
+        });
+        let Some(previous) = previous else {
             let _ = conn.close().await;
             return;
         };
@@ -596,7 +623,7 @@ async fn ping_pong(addr: SocketAddr, conn: Arc<dyn Conn + Send + Sync>, pings: R
         }
         log::debug!(
             "{addr}: ping round trip {:?}",
-            pings.borrow().round_trip.get(&addr)
+            pings.borrow().round_trip(addr)
         );
     }
 }
@@ -976,7 +1003,7 @@ mod faster_path_tests {
         assert!(conn.send(input, handle).await.is_err());
         let measure = async {
             loop {
-                let round_trip = conn.pings.borrow().round_trip.get(&wifi).copied();
+                let round_trip = conn.pings.borrow().round_trip(wifi);
                 match round_trip {
                     Some(round_trip) => break round_trip,
                     None => tokio::time::sleep(Duration::from_millis(50)).await,
@@ -1001,6 +1028,34 @@ mod faster_path_tests {
         assert_eq!((wired_inputs.get(), wifi_inputs.get()), (1, 0));
         assert_eq!(clients.active_addr(handle), Some(wired));
         assert!(!conn.conns.lock().await.contains_key(&wifi));
+    }
+
+    async fn check_recovered() {
+        let cert = Certificate::generate_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let (wired, _) = peer(cert.clone()).await;
+        let (other, _) = peer(cert.clone()).await;
+        let clients = ClientManager::default();
+        let handle = clients.add_client();
+        clients.set_active_addr(handle, Some(wired));
+        let conn = LanMouseConnection::new(cert.clone(), clients.clone(), Default::default());
+
+        // slow when the probe started, quick again before it is acted on
+        let late = Duration::from_millis(12);
+        round(&mut conn.pings.borrow_mut(), wired, late);
+        let found = find_faster_path(vec![other], cert, Duration::from_secs(1))
+            .await
+            .expect("loopback answers faster than one second");
+        round(&mut conn.pings.borrow_mut(), wired, late / 30);
+        conn.move_to(handle, found).await;
+        assert_eq!(clients.active_addr(handle), Some(wired));
+        assert!(conn.conns.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_recovered_during_the_probe_is_kept() {
+        tokio::task::LocalSet::new()
+            .run_until(check_recovered())
+            .await;
     }
 
     #[tokio::test]
@@ -1104,16 +1159,60 @@ mod faster_path_tests {
         let mut pings = Pings::default();
         pings.sent(addr);
         assert!(!pings.finish_round(addr), "no answer yet");
-        assert!(!pings.round_trip.contains_key(&addr));
+        assert!(pings.round_trip(addr).is_none());
 
         pings.sent(addr);
         pings.answered(addr);
         assert!(pings.finish_round(addr));
-        assert!(pings.round_trip[&addr] < Duration::from_secs(1));
+        assert!(pings.round_trip(addr).unwrap() < Duration::from_secs(1));
 
         // an unanswered round leaves no stale measurement behind
         assert!(!pings.finish_round(addr));
-        assert!(!pings.round_trip.contains_key(&addr));
+        assert!(pings.round_trip(addr).is_none());
+    }
+
+    /// Record a complete round answered in `round_trip`.
+    fn round(pings: &mut Pings, addr: SocketAddr, round_trip: Duration) {
+        pings.answered.insert(addr);
+        pings.best.insert(addr, round_trip);
+        assert!(pings.finish_round(addr));
+    }
+
+    #[test]
+    fn one_slow_round_does_not_make_a_wired_connection_slow() {
+        let wired: SocketAddr = "169.254.127.94:4242".parse().unwrap();
+        let (fast, late) = (Duration::from_micros(400), Duration::from_millis(12));
+        let mut pings = Pings::default();
+        for _ in 0..ROUND_TRIP_ROUNDS {
+            round(&mut pings, wired, fast);
+        }
+        for _ in 0..ROUND_TRIP_ROUNDS / 2 {
+            round(&mut pings, wired, late);
+            assert_eq!(pings.slow(wired), None);
+        }
+        // most of the last rounds were late: no longer a hiccup
+        round(&mut pings, wired, late);
+        assert_eq!(pings.slow(wired), Some(late));
+    }
+
+    #[test]
+    fn one_quick_round_does_not_make_a_wifi_connection_fast() {
+        let wifi: SocketAddr = "192.168.68.75:4242".parse().unwrap();
+        let (fluke, usual) = (Duration::from_millis(2), Duration::from_millis(7));
+        let mut pings = Pings::default();
+        for _ in 0..ROUND_TRIP_ROUNDS {
+            round(&mut pings, wifi, usual);
+        }
+        round(&mut pings, wifi, fluke);
+        assert_eq!(pings.slow(wifi), Some(usual));
+    }
+
+    #[test]
+    fn a_connection_that_starts_slow_is_known_after_one_round() {
+        let wifi: SocketAddr = "192.168.68.75:4242".parse().unwrap();
+        let mut pings = Pings::default();
+        round(&mut pings, wifi, Duration::from_millis(7));
+        assert_eq!(pings.slow(wifi), Some(Duration::from_millis(7)));
     }
 
     #[tokio::test]
